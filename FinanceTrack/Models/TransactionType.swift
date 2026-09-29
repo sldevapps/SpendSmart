@@ -41,6 +41,17 @@ enum TransactionType: String, Codable, CaseIterable, Identifiable {
     /// Projected Available. Feeds the Dashboard's "Saved" Quick Stat (`SavedViaTransferCalculator`)
     /// instead.
     case transferToSavings
+    /// ADJUSTMENT +/- — a plain manual correction to a Manual Account's balance, distinct from
+    /// `.balanceAdjustment` (which sets an ABSOLUTE new balance via the dedicated
+    /// `BalanceAdjustmentView` and is never offered as a Type choice). These two are chosen right
+    /// in Account Register like any other Type and always move the balance by the entered amount
+    /// in one direction — `.adjustmentIncrease` (+) always adds, `.adjustmentDecrease` (-) always
+    /// subtracts, regardless of account type. Unlike `.expense`/`.income`, this direction never
+    /// flips for a credit card: "Adjustment +" always means "$X more available/owed to me,"
+    /// exactly the plain correction Scott asked for. Like every other Manual Account correction
+    /// type, these never count toward Weekly/Monthly spending.
+    case adjustmentIncrease
+    case adjustmentDecrease
 
     var id: String { rawValue }
 
@@ -55,6 +66,8 @@ enum TransactionType: String, Codable, CaseIterable, Identifiable {
         case .transferWithdrawal: return "Transfer WD"
         case .transferDeposit: return "Transfer to Checking"
         case .transferToSavings: return "Transfer To Savings"
+        case .adjustmentIncrease: return "Adjustment +"
+        case .adjustmentDecrease: return "Adjustment -"
         }
     }
 
@@ -63,7 +76,8 @@ enum TransactionType: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .expense: return true
         case .income, .transfer, .creditCardPayment, .refund, .balanceAdjustment,
-             .transferWithdrawal, .transferDeposit, .transferToSavings:
+             .transferWithdrawal, .transferDeposit, .transferToSavings,
+             .adjustmentIncrease, .adjustmentDecrease:
             return false
         }
     }

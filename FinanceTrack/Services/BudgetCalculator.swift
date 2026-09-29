@@ -237,7 +237,8 @@ enum BudgetCalculator {
         // a Manual Account entry concept only — see `TransactionType.transferWithdrawal`'s own
         // header), so these cases can never actually be hit here; excluded for the same reason
         // `.income`/`.transfer`/etc. already are.
-        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings:
+        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings,
+             .adjustmentIncrease, .adjustmentDecrease:
             return nil
         }
     }
@@ -316,7 +317,8 @@ enum BudgetCalculator {
         // removed from the picker per Scott's explicit request), so it gets the exact same
         // unconditional treatment — a transfer between the user's own accounts is never spending,
         // regardless of which accounts are involved or what the per-entry toggle says.
-        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferToSavings, .transferDeposit: return false
+        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferToSavings, .transferDeposit,
+             .adjustmentIncrease, .adjustmentDecrease: return false
         }
     }
 
@@ -418,7 +420,8 @@ enum BudgetCalculator {
         // it's the sole remaining deposit-direction transfer concept, and per Scott's own framing
         // a transfer between his own accounts should never behave like a refund reducing spending,
         // regardless of which accounts are involved or what the per-entry toggle says.
-        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferToSavings, .transferDeposit: return nil
+        case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferToSavings, .transferDeposit,
+             .adjustmentIncrease, .adjustmentDecrease: return nil
         }
     }
 }

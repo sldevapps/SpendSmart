@@ -44,7 +44,8 @@ enum DailyTransactionTotals {
         case .refund, .income: return -transaction.amount
         // Never actually imported (Transfer WD/Dep are a Manual Account entry concept only), kept
         // here purely so this switch stays total over every `TransactionType` case.
-        case .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings:
+        case .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings,
+             .adjustmentIncrease, .adjustmentDecrease:
             return 0
         }
     }

@@ -89,6 +89,18 @@ enum ManualTransactionDeletionService {
                 message: "This transfer will be removed, the balance(s) it affected will be reversed, and it will no longer count toward this month's Saved total.",
                 destructiveActionTitle: "Delete Transfer"
             )
+        case .adjustmentIncrease:
+            return ConfirmationCopy(
+                title: "Delete Adjustment +?",
+                message: "This entry will be removed from the account register and the balance will be adjusted back down by the same amount.",
+                destructiveActionTitle: "Delete Adjustment"
+            )
+        case .adjustmentDecrease:
+            return ConfirmationCopy(
+                title: "Delete Adjustment -?",
+                message: "This entry will be removed from the account register and the balance will be adjusted back up by the same amount.",
+                destructiveActionTitle: "Delete Adjustment"
+            )
         }
     }
 
@@ -138,6 +150,8 @@ enum ManualTransactionDeletionService {
         // (tagged via `transferCounterpartyPlaidAccountId`, no local balance to reverse), or
         // simply unset if the user never picked a counterparty.
         case .transferWithdrawal, .transferDeposit, .transferToSavings:
+            return transaction.account != nil
+        case .adjustmentIncrease, .adjustmentDecrease:
             return transaction.account != nil
         }
     }
@@ -211,6 +225,16 @@ enum ManualTransactionDeletionService {
             }
             if let counterparty = transaction.transferCounterpartyAccount {
                 AccountBalanceManager.applyRefund(amount: transaction.amount, to: counterparty)
+            }
+        case .adjustmentIncrease:
+            // Undo an "Adjustment +" by subtracting the same amount back out.
+            if let account = transaction.account {
+                AccountBalanceManager.applyAdjustmentDecrease(amount: transaction.amount, to: account)
+            }
+        case .adjustmentDecrease:
+            // Undo an "Adjustment -" by adding the same amount back in.
+            if let account = transaction.account {
+                AccountBalanceManager.applyAdjustmentIncrease(amount: transaction.amount, to: account)
             }
         }
     }

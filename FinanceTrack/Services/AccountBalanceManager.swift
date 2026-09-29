@@ -72,6 +72,22 @@ enum AccountBalanceManager {
         account.updatedAt = .now
     }
 
+    /// "Adjustment +" always adds the entered amount to the balance, regardless of account type —
+    /// unlike `applyIncome`/`applyExpense`, this direction never flips for a credit card, since the
+    /// whole point of this Type is a plain, literal correction ("$X more") rather than a real
+    /// expense/deposit event.
+    static func applyAdjustmentIncrease(amount: Decimal, to account: Account) {
+        account.currentBalance += amount
+        account.updatedAt = .now
+    }
+
+    /// "Adjustment -" always subtracts the entered amount from the balance, regardless of account
+    /// type — the exact inverse of `applyAdjustmentIncrease`, so the two always cancel out.
+    static func applyAdjustmentDecrease(amount: Decimal, to account: Account) {
+        account.currentBalance -= amount
+        account.updatedAt = .now
+    }
+
     /// Sum of `currentBalance` across non-archived accounts whose type is in `types`. Used for
     /// the Accounts screen's summary tiles (e.g. total cash, total credit card balance) — pulled
     /// out as a pure function so archiving behavior is testable without SwiftUI.

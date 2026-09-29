@@ -266,7 +266,8 @@ struct AddExpenseView: View {
     /// `.balanceAdjustment`/`.creditCardPayment`/`.transfer` entry must never reach this screen.
     static func isEligibleForFullEdit(_ transaction: FinanceTransaction) -> Bool {
         switch transaction.type {
-        case .expense, .refund, .income, .transferWithdrawal, .transferDeposit, .transferToSavings:
+        case .expense, .refund, .income, .transferWithdrawal, .transferDeposit, .transferToSavings,
+             .adjustmentIncrease, .adjustmentDecrease:
             return true
         case .transfer, .creditCardPayment, .balanceAdjustment:
             return false
@@ -358,7 +359,7 @@ struct AddExpenseView: View {
         // itself is NOT removed from `TransactionType` — any transaction already saved with it
         // keeps decoding, displaying, and calculating exactly as before; it just can't be chosen
         // for a NEW entry anymore.
-        var types: [TransactionType] = [.expense, .refund, .income, .transferDeposit]
+        var types: [TransactionType] = [.expense, .refund, .income, .transferDeposit, .adjustmentIncrease, .adjustmentDecrease]
         if hasSavingsAccount { types.append(.transferToSavings) }
         return types
     }
@@ -435,6 +436,8 @@ struct AddExpenseView: View {
         case .transferWithdrawal: return "Add Transfer WD"
         case .transferDeposit: return "Add Transfer Dep"
         case .transferToSavings: return "Add Transfer To Savings"
+        case .adjustmentIncrease: return "Add Adjustment +"
+        case .adjustmentDecrease: return "Add Adjustment -"
         case .transfer, .creditCardPayment, .balanceAdjustment: return "Add Expense"
         }
     }
@@ -445,6 +448,7 @@ struct AddExpenseView: View {
         case .refund: return "Refund Amount"
         case .income: return "Deposit Amount"
         case .transferWithdrawal, .transferDeposit, .transferToSavings: return "Transfer Amount"
+        case .adjustmentIncrease, .adjustmentDecrease: return "Adjustment Amount"
         case .transfer, .creditCardPayment, .balanceAdjustment: return "Amount"
         }
     }
@@ -1300,6 +1304,10 @@ struct AddExpenseView: View {
                 case .transferDeposit:
                     if let oldAccount { AccountBalanceManager.applyExpense(amount: oldAmount, to: oldAccount) }
                     if let oldCounterparty { AccountBalanceManager.applyRefund(amount: oldAmount, to: oldCounterparty) }
+                case .adjustmentIncrease:
+                    if let oldAccount { AccountBalanceManager.applyAdjustmentDecrease(amount: oldAmount, to: oldAccount) }
+                case .adjustmentDecrease:
+                    if let oldAccount { AccountBalanceManager.applyAdjustmentIncrease(amount: oldAmount, to: oldAccount) }
                 case .transfer, .creditCardPayment, .balanceAdjustment:
                     break
                 }
@@ -1388,6 +1396,10 @@ struct AddExpenseView: View {
             case .transferDeposit:
                 AccountBalanceManager.applyIncome(amount: amount, to: effectiveAccount)
                 if let counterpartyAccount { AccountBalanceManager.applyExpense(amount: amount, to: counterpartyAccount) }
+            case .adjustmentIncrease:
+                AccountBalanceManager.applyAdjustmentIncrease(amount: amount, to: effectiveAccount)
+            case .adjustmentDecrease:
+                AccountBalanceManager.applyAdjustmentDecrease(amount: amount, to: effectiveAccount)
             case .transfer, .creditCardPayment, .balanceAdjustment:
                 break
             }

@@ -381,8 +381,8 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
     /// Money leaving an account, matching `signedActivityAmount` on the Activity screen.
     private static func isMoneyOut(_ type: TransactionType) -> Bool {
         switch type {
-        case .expense, .transferWithdrawal, .transferToSavings: return true
-        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment: return false
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return true
+        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment, .adjustmentIncrease: return false
         }
     }
 
@@ -651,8 +651,8 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
     /// new cross-file dependency for a single switch statement.
     private func signedDisplayAmount(for transaction: FinanceTransaction) -> Decimal {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return -transaction.amount
-        case .refund, .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferDeposit: return transaction.amount
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return -transaction.amount
+        case .refund, .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferDeposit, .adjustmentIncrease: return transaction.amount
         }
     }
 

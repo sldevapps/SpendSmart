@@ -135,9 +135,9 @@ enum CalculateTransactionsCalculator {
     /// entirely derived here from `type`, never read from a negative stored value.
     static func signedAmount(for transaction: FinanceTransaction) -> Decimal {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings:
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease:
             return -transaction.amount
-        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment:
+        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment, .adjustmentIncrease:
             return transaction.amount
         }
     }

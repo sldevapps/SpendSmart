@@ -43,8 +43,8 @@ struct TransactionRow: View {
 
     private var typeBadgeColor: Color {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return Theme.statusOver
-        case .refund, .income, .transferDeposit: return Theme.statusGood
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return Theme.statusOver
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return Theme.statusGood
         case .creditCardPayment: return Theme.accent
         case .transfer: return Theme.accentSecondary
         case .balanceAdjustment: return Theme.textTertiary
@@ -53,16 +53,16 @@ struct TransactionRow: View {
 
     private var signPrefix: String {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return "-"
-        case .refund, .income, .transferDeposit: return "+"
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return "-"
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return "+"
         case .transfer, .creditCardPayment, .balanceAdjustment: return ""
         }
     }
 
     private var amountColor: Color {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return Theme.textSecondary
-        case .refund, .income, .transferDeposit: return Theme.statusGood
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return Theme.textSecondary
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return Theme.statusGood
         case .transfer, .creditCardPayment, .balanceAdjustment: return Theme.textTertiary
         }
     }

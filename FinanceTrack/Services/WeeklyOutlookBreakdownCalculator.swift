@@ -117,7 +117,7 @@ enum WeeklyOutlookBreakdownCalculator {
             switch transaction.type {
             case .expense: delta = transaction.amount
             case .refund: delta = -transaction.amount
-            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings: delta = nil
+            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings, .adjustmentIncrease, .adjustmentDecrease: delta = nil
             }
             guard let delta else { continue }
             let key = "plaid:\(plaidAccountId)"
@@ -140,7 +140,8 @@ enum WeeklyOutlookBreakdownCalculator {
             switch transaction.type {
             case .expense: actualPaidByAccountAndBill[key, default: [:]][bill.id, default: 0] += transaction.amount
             case .refund: actualPaidByAccountAndBill[key, default: [:]][bill.id, default: 0] -= transaction.amount
-            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings:
+            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings,
+                 .adjustmentIncrease, .adjustmentDecrease:
                 continue
             }
             manualAccountByKey[key] = account.id

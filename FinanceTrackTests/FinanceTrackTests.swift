@@ -933,6 +933,97 @@ final class FinanceTrackTests: XCTestCase {
         XCTAssertEqual(checking.currentBalance, 500)
     }
 
+    // MARK: - Adjustment +/- (Account Register)
+
+    /// "Adjustment +" must always add, regardless of account type — never flip direction for a
+    /// credit card the way `.income`/`.expense` do, since this is a plain manual correction.
+    func testAdjustmentIncreaseAlwaysAddsRegardlessOfAccountType() {
+        let checking = Account(name: "Checking", type: .checking, currentBalance: 500)
+        let card = Account(name: "Card", type: .creditCard, currentBalance: 200)
+
+        AccountBalanceManager.applyAdjustmentIncrease(amount: 25, to: checking)
+        AccountBalanceManager.applyAdjustmentIncrease(amount: 25, to: card)
+
+        XCTAssertEqual(checking.currentBalance, 525)
+        XCTAssertEqual(card.currentBalance, 225)
+    }
+
+    /// "Adjustment -" must always subtract, regardless of account type.
+    func testAdjustmentDecreaseAlwaysSubtractsRegardlessOfAccountType() {
+        let checking = Account(name: "Checking", type: .checking, currentBalance: 500)
+        let card = Account(name: "Card", type: .creditCard, currentBalance: 200)
+
+        AccountBalanceManager.applyAdjustmentDecrease(amount: 25, to: checking)
+        AccountBalanceManager.applyAdjustmentDecrease(amount: 25, to: card)
+
+        XCTAssertEqual(checking.currentBalance, 475)
+        XCTAssertEqual(card.currentBalance, 175)
+    }
+
+    /// The two must always be exact inverses of each other.
+    func testAdjustmentIncreaseAndDecreaseAreExactInverses() {
+        let account = Account(name: "Checking", type: .checking, currentBalance: 300)
+        AccountBalanceManager.applyAdjustmentIncrease(amount: 42.17, to: account)
+        AccountBalanceManager.applyAdjustmentDecrease(amount: 42.17, to: account)
+        XCTAssertEqual(account.currentBalance, 300)
+    }
+
+    func testAdjustmentTypesHaveTheRequestedLabelsAndNeverCountAsSpending() {
+        XCTAssertEqual(TransactionType.adjustmentIncrease.label, "Adjustment +")
+        XCTAssertEqual(TransactionType.adjustmentDecrease.label, "Adjustment -")
+        XCTAssertFalse(TransactionType.adjustmentIncrease.countsAsSpending)
+        XCTAssertFalse(TransactionType.adjustmentDecrease.countsAsSpending)
+    }
+
+    /// Account Register (Manual Account entry) must offer both new types; the general (non-manual)
+    /// entry flow must not gain them, since they're an Account Register concept only.
+    func testAddExpenseViewOffersAdjustmentTypesOnlyForManualAccountEntry() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Expenses/AddExpenseView.swift")
+        guard let range = source.range(of: "private var availableTypes: [TransactionType] {") else {
+            return XCTFail("availableTypes not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(900))
+        XCTAssertTrue(section.contains(".adjustmentIncrease"))
+        XCTAssertTrue(section.contains(".adjustmentDecrease"))
+        guard let nonManualRange = section.range(of: "guard isManualAccountEntry else { return [.expense, .refund, .income] }") else {
+            return XCTFail("non-manual fallback list not found")
+        }
+        XCTAssertFalse(section[..<nonManualRange.upperBound].contains("adjustment"))
+    }
+
+    /// An "Adjustment +"/"Adjustment -" entry must be eligible for the same full-edit and
+    /// amount-edit affordances any other single-account-effect Manual Account entry gets.
+    func testAdjustmentEntriesAreEligibleForFullEditAndAmountEdit() {
+        let account = Account(name: "Checking", type: .checking, currentBalance: 500)
+        let increase = FinanceTransaction(amount: 25, type: .adjustmentIncrease, source: .manual, account: account)
+        let decrease = FinanceTransaction(amount: 25, type: .adjustmentDecrease, source: .manual, account: account)
+        XCTAssertTrue(AddExpenseView.isEligibleForFullEdit(increase))
+        XCTAssertTrue(AddExpenseView.isEligibleForFullEdit(decrease))
+        XCTAssertTrue(TransactionAmountEditView.isEligible(increase))
+        XCTAssertTrue(TransactionAmountEditView.isEligible(decrease))
+    }
+
+    /// Deleting an Adjustment entry must reverse exactly the balance effect it applied.
+    func testDeletingAdjustmentEntryReversesTheBalanceEffect() throws {
+        let context = makeAutosaveTestContext()
+        let account = Account(name: "Checking", type: .checking, currentBalance: 500)
+        context.insert(account)
+
+        let increase = FinanceTransaction(amount: 40, type: .adjustmentIncrease, source: .manual, account: account)
+        context.insert(increase)
+        AccountBalanceManager.applyAdjustmentIncrease(amount: 40, to: account)
+        XCTAssertEqual(account.currentBalance, 540)
+        XCTAssertTrue(ManualTransactionDeletionService.delete(increase, context: context))
+        XCTAssertEqual(account.currentBalance, 500)
+
+        let decrease = FinanceTransaction(amount: 15, type: .adjustmentDecrease, source: .manual, account: account)
+        context.insert(decrease)
+        AccountBalanceManager.applyAdjustmentDecrease(amount: 15, to: account)
+        XCTAssertEqual(account.currentBalance, 485)
+        XCTAssertTrue(ManualTransactionDeletionService.delete(decrease, context: context))
+        XCTAssertEqual(account.currentBalance, 500)
+    }
+
     // MARK: - Add Expense flow (exclude from reports / pending)
 
     func testExcludedTransactionDoesNotCountTowardWeeklySpending() {
@@ -21794,8 +21885,8 @@ final class FinanceTrackTests: XCTestCase {
         // unchanged by this task.
         let signPrefix: String
         switch deposit.type {
-        case .expense, .transferWithdrawal, .transferToSavings: signPrefix = "-"
-        case .refund, .income, .transferDeposit: signPrefix = "+"
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: signPrefix = "-"
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: signPrefix = "+"
         case .transfer, .creditCardPayment, .balanceAdjustment: signPrefix = ""
         }
         XCTAssertEqual(signPrefix, "+")
@@ -32620,8 +32711,8 @@ final class FinanceTrackTests: XCTestCase {
         let filtered = ActivityTabPresenter.transactions(for: tab, in: transactions).filter { interval.contains($0.date) }
         return filtered.reduce(Decimal(0)) { total, transaction in
             switch transaction.type {
-            case .expense, .transferWithdrawal, .transferToSavings: return total - transaction.amount
-            case .refund, .income, .transferDeposit: return total + transaction.amount
+            case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return total - transaction.amount
+            case .refund, .income, .transferDeposit, .adjustmentIncrease: return total + transaction.amount
             case .transfer, .creditCardPayment, .balanceAdjustment: return total + transaction.amount
             }
         }
@@ -33087,8 +33178,8 @@ final class FinanceTrackTests: XCTestCase {
 
     private func activitySignedAmountSpec(_ transaction: FinanceTransaction) -> Decimal {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return -transaction.amount
-        case .refund, .income, .transferDeposit: return transaction.amount
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return -transaction.amount
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return transaction.amount
         case .transfer, .creditCardPayment, .balanceAdjustment: return transaction.amount
         }
     }
@@ -35050,6 +35141,40 @@ final class FinanceTrackTests: XCTestCase {
         let allNow = try context.fetch(FetchDescriptor<FinanceTransaction>())
         XCTAssertEqual(allNow.count, 8)
         XCTAssertTrue(allNow.contains { $0.id == deletedID })
+    }
+
+    /// ROOT-CAUSE FIX — export writes an "Adjustment +"/"Adjustment -" row like any other
+    /// transaction, but `restorableTypesByLabel` didn't recognize either label, so restore
+    /// silently dropped it: a real, one-way data-loss gap in the CSV export→restore round trip for
+    /// this new Type. Proves both directions actually restore, at the CORRECT amount and balance.
+    @MainActor
+    func testCSVImportRestoresAdjustmentIncreaseAndDecreaseAtTheCorrectAmount() throws {
+        let context = makeCSVImportTestContext()
+        let account = Account(name: "Checking", type: .checking, currentBalance: 1000)
+        context.insert(account)
+        try context.save()
+
+        let exportAccount = Account(name: "Checking", type: .checking)
+        let increase = csvTransaction(amount: 40, date: csvDate(2026, 8, 1), type: .adjustmentIncrease, note: "Adj +", account: exportAccount)
+        let decrease = csvTransaction(amount: 15, date: csvDate(2026, 8, 2), type: .adjustmentDecrease, note: "Adj -", account: exportAccount)
+        let csv = exportedCSV(for: [exportAccount], transactions: [increase, decrease])
+
+        let preview = TransactionCSVImportService.preview(
+            parseResult: TransactionCSVImportService.parse(csv),
+            existingTransactionIDs: [],
+            accounts: [account]
+        )
+        XCTAssertEqual(preview.restorable.count, 2, "both Adjustment rows must be recognized as restorable, not silently skipped")
+
+        let restoredCount = try TransactionCSVImportService.restore(restorable: preview.restorable, accounts: [account], categories: [], context: context)
+        XCTAssertEqual(restoredCount, 2)
+
+        let restored = try context.fetch(FetchDescriptor<FinanceTransaction>())
+        XCTAssertEqual(Set(restored.map(\.id)), [increase.id, decrease.id])
+        XCTAssertEqual(restored.first { $0.id == increase.id }?.amount, 40)
+        XCTAssertEqual(restored.first { $0.id == decrease.id }?.amount, 15)
+        // 1000 + 40 - 15 = 1025, applied in the order restore() iterates `restorable`.
+        XCTAssertEqual(account.currentBalance, 1025)
     }
 
     @MainActor
@@ -37857,7 +37982,7 @@ final class FinanceTrackTests: XCTestCase {
         guard let range = source.range(of: "private var availableTypes: [TransactionType]") else {
             XCTFail("availableTypes not found"); return
         }
-        let section = String(source[range.lowerBound...].prefix(800))
+        let section = String(source[range.lowerBound...].prefix(1000))
         XCTAssertTrue(section.contains("if hasSavingsAccount { types.append(.transferToSavings) }"))
     }
 

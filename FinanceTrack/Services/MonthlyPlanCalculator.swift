@@ -135,7 +135,8 @@ enum MonthlyPlanCalculator {
             switch transaction.type {
             case .expense: actualPaidByBillID[bill.id, default: 0] += transaction.amount
             case .refund: actualPaidByBillID[bill.id, default: 0] -= transaction.amount
-            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings:
+            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferWithdrawal, .transferDeposit, .transferToSavings,
+                 .adjustmentIncrease, .adjustmentDecrease:
                 continue
             }
         }

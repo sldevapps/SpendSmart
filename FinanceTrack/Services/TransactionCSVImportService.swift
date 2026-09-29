@@ -192,6 +192,8 @@ enum TransactionCSVImportService {
         TransactionType.income.label: .income,
         TransactionType.transferWithdrawal.label: .transferWithdrawal,
         TransactionType.transferDeposit.label: .transferDeposit,
+        TransactionType.adjustmentIncrease.label: .adjustmentIncrease,
+        TransactionType.adjustmentDecrease.label: .adjustmentDecrease,
     ]
 
     private static let unsupportedTypesByLabel: [String: TransactionType] = [
@@ -208,8 +210,8 @@ enum TransactionCSVImportService {
     /// `FinanceTransaction.amount` stores, for the restorable types only.
     private static func rawAmount(signed: Decimal, type: TransactionType) -> Decimal {
         switch type {
-        case .expense, .transferWithdrawal, .transferToSavings: return -signed
-        case .refund, .income, .transferDeposit: return signed
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return -signed
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return signed
         case .transfer, .creditCardPayment, .balanceAdjustment: return signed
         }
     }
@@ -470,6 +472,8 @@ enum TransactionCSVImportService {
                 case .expense, .transferWithdrawal, .transferToSavings: AccountBalanceManager.applyExpense(amount: row.rawAmount, to: account)
                 case .refund: AccountBalanceManager.applyRefund(amount: row.rawAmount, to: account)
                 case .income, .transferDeposit: AccountBalanceManager.applyIncome(amount: row.rawAmount, to: account)
+                case .adjustmentIncrease: AccountBalanceManager.applyAdjustmentIncrease(amount: row.rawAmount, to: account)
+                case .adjustmentDecrease: AccountBalanceManager.applyAdjustmentDecrease(amount: row.rawAmount, to: account)
                 case .transfer, .creditCardPayment, .balanceAdjustment:
                     break // unreachable — parse() never produces these as restorable rows.
                 }

@@ -86,8 +86,8 @@ struct RegisterImportResolvedType {
     /// can never diverge.
     var increasesBalance: Bool {
         switch transactionType {
-        case .income, .transferDeposit: return true
-        case .expense, .transferWithdrawal: return false
+        case .income, .transferDeposit, .adjustmentIncrease: return true
+        case .expense, .transferWithdrawal, .adjustmentDecrease: return false
         case .transfer, .creditCardPayment, .refund, .balanceAdjustment, .transferToSavings: return false
         }
     }

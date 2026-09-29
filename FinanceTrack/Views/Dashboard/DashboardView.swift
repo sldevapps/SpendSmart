@@ -1717,16 +1717,16 @@ private struct RecentActivityRow: View {
 
     private var amountColor: Color {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return Theme.textPrimary
-        case .refund, .income, .transferDeposit: return Theme.statusGood
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return Theme.textPrimary
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return Theme.statusGood
         case .transfer, .creditCardPayment, .balanceAdjustment: return Theme.textTertiary
         }
     }
 
     private var signPrefix: String {
         switch transaction.type {
-        case .expense, .transferWithdrawal, .transferToSavings: return "-"
-        case .refund, .income, .transferDeposit: return "+"
+        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return "-"
+        case .refund, .income, .transferDeposit, .adjustmentIncrease: return "+"
         case .transfer, .creditCardPayment, .balanceAdjustment: return ""
         }
     }
