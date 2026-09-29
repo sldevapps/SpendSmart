@@ -41658,6 +41658,171 @@ final class FinanceTrackTests: XCTestCase {
         XCTAssertTrue(section.contains("guard permissionState == .authorized || currentPermissionState() == .authorized else { return }"))
     }
 
+    // MARK: - SpendAI Voice — one question per listening session
+
+    /// ROOT-CAUSE FIX — `send(_:)` used to unconditionally call `startVoiceListening` again once
+    /// every answer arrived, so voice conversations never actually stopped listening. That call
+    /// must never exist in `send(_:)` again — the ONLY places `startVoiceListening` may be called
+    /// are the explicit user-tap sites (the "Ask another question" bar, the keyboard mic icon, and
+    /// the very first open via `beginVoiceModeIfPossible`).
+    func testSendFunctionNeverAutomaticallyRestartsListening() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: "private func send(_ conversationModel: AskSpendSmartConversationModel) {") else {
+            return XCTFail("send(_:) not found")
+        }
+        guard let end = source.range(of: "\n    }", range: range.upperBound..<source.endIndex) else {
+            return XCTFail("send(_:) body did not end where expected")
+        }
+        let body = String(source[range.lowerBound..<end.upperBound])
+        XCTAssertFalse(body.contains("startVoiceListening"), "send(_:) must never call startVoiceListening — this was the exact bug that kept the microphone listening after every answer")
+    }
+
+    /// Every remaining `startVoiceListening` call site must be one of the three explicit-user-action
+    /// sites — never a fourth, automatic one reintroduced elsewhere in the file.
+    func testStartVoiceListeningIsOnlyCalledFromExplicitUserActionSites() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        let callSites = source.components(separatedBy: "\n").enumerated()
+            .filter { $0.element.contains("startVoiceListening(conversationModel)") }
+        // beginVoiceModeIfPossible (first open / New Conversation), the "Ask another question" bar
+        // button, and the keyboard-mic-icon button — exactly three, never a fourth automatic one.
+        XCTAssertEqual(callSites.count, 3, "unexpected startVoiceListening call sites: \(callSites.map(\.element))")
+    }
+
+    /// `send(_:)` must not force `inputMode` back to `.keyboard` either — doing so used to hide the
+    /// voice "Ask another question" bar after every voice-driven turn, even though the mic itself
+    /// stays correctly off either way; leaving `inputMode` alone is what keeps that idle voice
+    /// control visible until the user taps it.
+    func testSendFunctionDoesNotForceKeyboardInputMode() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: "private func send(_ conversationModel: AskSpendSmartConversationModel) {") else {
+            return XCTFail("send(_:) not found")
+        }
+        guard let end = source.range(of: "\n    }", range: range.upperBound..<source.endIndex) else {
+            return XCTFail("send(_:) body did not end where expected")
+        }
+        let body = String(source[range.lowerBound..<end.upperBound])
+        XCTAssertFalse(body.contains("inputMode = .keyboard"))
+    }
+
+    /// PART 5 — the only way a NEW listening session begins after an answer is the user tapping the
+    /// idle "Ask another question" bar, which must itself still guard against double-starting an
+    /// already-active session.
+    func testAskAnotherQuestionBarStartsAFreshSessionOnExplicitTap() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: "private func voiceInputBar(_ conversationModel: AskSpendSmartConversationModel) -> some View {") else {
+            return XCTFail("voiceInputBar not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(400))
+        XCTAssertTrue(section.contains("guard !voiceInput.isListening, voiceInput.currentPermissionState() == .authorized else { return }"))
+        XCTAssertTrue(section.contains("startVoiceListening(conversationModel)"))
+    }
+
+    /// PART 12 — a typed question must never itself start the microphone. `inputBar` (the plain
+    /// text-entry control) only starts listening from its own dedicated mic-icon button, never as a
+    /// side effect of submitting text via Return or the send arrow.
+    func testInputBarSendControlsNeverStartListening() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: "private func inputBar(_ conversationModel: AskSpendSmartConversationModel) -> some View {") else {
+            return XCTFail("inputBar not found")
+        }
+        guard let onSubmitRange = source.range(of: ".onSubmit { send(conversationModel) }", range: range.upperBound..<source.endIndex) else {
+            return XCTFail("onSubmit send site not found")
+        }
+        let beforeOnSubmit = String(source[range.lowerBound..<onSubmitRange.lowerBound])
+        // The mic-icon overlay (its own explicit tap target) is the one legitimate
+        // `startVoiceListening` call inside this function — Return/send themselves must not.
+        XCTAssertEqual(beforeOnSubmit.components(separatedBy: "startVoiceListening").count - 1, 1)
+    }
+
+    /// PART 15 — backgrounding the app must stop any active listening session, and there must be no
+    /// corresponding auto-resume call for when the app returns to the foreground.
+    func testScenePhaseChangeStopsListeningAndNeverResumesItAutomatically() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: ".onChange(of: scenePhase) { _, newPhase in") else {
+            return XCTFail("scenePhase handling not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(200))
+        XCTAssertTrue(section.contains("if newPhase != .active {"))
+        XCTAssertTrue(section.contains("voiceInput.stopListening()"))
+        XCTAssertFalse(section.contains("startVoiceListening"))
+    }
+
+    /// PART 16 — Done (`dismiss()`) must still tear down any active listening session via the
+    /// existing `.onDisappear` hook; reopening SpendAI must never auto-resume a PRIOR session (each
+    /// open re-evaluates permission and starts its own fresh one via `beginVoiceModeIfPossible`).
+    func testDoneDismissalStillStopsListeningViaOnDisappear() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        XCTAssertTrue(source.contains("Button(\"Done\") { dismiss() }"))
+        XCTAssertTrue(source.contains(".onDisappear {\n            voiceInput.stopListening()\n        }"))
+    }
+
+    /// PART 3/10 — the recognizer must already be stopped before a spoken question is submitted:
+    /// `resetSilenceTimer`'s auto-submit path calls `stopListening()` BEFORE invoking the submit
+    /// closure that triggers `send(_:)`, so the microphone can never still be capturing audio (and
+    /// could never hear SpendAI's own answer) while a question is being processed or answered.
+    func testSilenceTimerStopsListeningBeforeSubmittingTheQuestion() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAIVoiceInputService.swift")
+        guard let range = source.range(of: "private func resetSilenceTimer() {") else {
+            return XCTFail("resetSilenceTimer not found")
+        }
+        guard let stopRange = source.range(of: "self.stopListening()", range: range.upperBound..<source.endIndex),
+              let submitRange = source.range(of: "submit?(finalText)", range: range.upperBound..<source.endIndex)
+        else { return XCTFail("stopListening()/submit call sites not found") }
+        XCTAssertLessThan(stopRange.lowerBound, submitRange.lowerBound, "the microphone must stop before the question is submitted for processing")
+    }
+
+    /// PART 6 — New Conversation clears the conversation/follow-up context (via a brand-new
+    /// `AskSpendSmartConversationModel`/service) but does not itself force a listening session open
+    /// mid-air outside the existing, already-approved voice-first-on-open flow; it routes through
+    /// the same `beginVoiceModeIfPossible` gate every other open uses (permission-checked, silent
+    /// fallback to keyboard), never a second, unguarded `startListening` call.
+    func testNewConversationButtonRoutesThroughTheSamePermissionGatedVoiceStart() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        guard let range = source.range(of: "startNewConversation(restoring: false)") else {
+            return XCTFail("New Conversation button action not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(120))
+        XCTAssertTrue(section.contains("await beginVoiceModeIfPossible()"))
+    }
+
+    /// PART 9/14 — a fresh listening session must never begin while one may already be running:
+    /// every user-facing "start listening" tap target guards on `voiceInput.isListening` (the
+    /// "Ask another question" bar) or goes through `startVoiceListening`, which itself always
+    /// clears `transcript` and installs a fresh tap after removing any existing one
+    /// (`SpendAIVoiceInputService.startListening`'s own `removeTap`-then-`installTap` sequence) —
+    /// never a duplicate tap or a stale transcript carried into a new session.
+    func testStartListeningAlwaysClearsTranscriptAndReplacesAnyExistingTap() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAIVoiceInputService.swift")
+        guard let range = source.range(of: "func startListening(onAutoSubmit: @escaping (String) -> Void) {") else {
+            return XCTFail("startListening not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(2000))
+        XCTAssertTrue(section.contains("transcript = \"\""))
+        XCTAssertTrue(section.contains("inputNode.removeTap(onBus: 0)"))
+        XCTAssertTrue(section.contains("inputNode.installTap(onBus: 0"))
+    }
+
+    /// PART 9/10/13 — conversation/follow-up context must survive across separate voice-listening
+    /// sessions: `conversationModel` (and the single `SystemAskSpendSmartService` instance holding
+    /// `followUpContext`) is only ever replaced by `startNewConversation`, never by starting,
+    /// stopping, or auto-restarting a voice session. Proves the two are structurally independent —
+    /// resetting the microphone can never reset what SpendAI remembers about the prior question.
+    func testVoiceSessionLifecycleNeverRecreatesTheConversationOrItsFollowUpContext() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/AskSpendSmart/AskSpendSmartView.swift")
+        for functionName in ["startVoiceListening", "switchToKeyboardInput", "send(_ conversationModel: AskSpendSmartConversationModel)"] {
+            guard let range = source.range(of: "func \(functionName)") ?? source.range(of: "private func \(functionName)") else {
+                return XCTFail("\(functionName) not found")
+            }
+            guard let end = source.range(of: "\n    }", range: range.upperBound..<source.endIndex) else {
+                return XCTFail("\(functionName) body did not end where expected")
+            }
+            let body = String(source[range.lowerBound..<end.upperBound])
+            XCTAssertFalse(body.contains("conversationModel ="), "\(functionName) must never reassign conversationModel — that would reset SpendAI's follow-up context")
+        }
+        // The one and only place `conversationModel` is (re)assigned.
+        XCTAssertEqual(source.components(separatedBy: "conversationModel = AskSpendSmartConversationModel(").count - 1, 1)
+    }
+
     // MARK: - ScheduledTransfer / ScheduledTransferPostingService
 
     func testScheduledTransferPostingServiceResolvesBeginningMidEndOfMonth() {

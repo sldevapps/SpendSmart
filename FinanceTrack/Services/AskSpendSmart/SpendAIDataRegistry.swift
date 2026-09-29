@@ -47,9 +47,10 @@ enum SpendAIDataRegistry {
                 merchant: plan.merchantFilter,
                 category: plan.categoryFilter,
                 pendingFilter: contextPendingFilter(plan.pendingFilter),
-                resultLimit: plan.resultLimit
+                resultLimit: plan.resultLimit,
+                connectedAccountsOnly: true
             )
-            return .transactionList(result)
+            return .transactionList(result, operation: plan.operation, dateRangeLabel: plan.dateRangeLabel)
 
         case .connectedAccounts:
             return .accountBalances(filteredAccounts(context.accountBalances(), isManual: false, nameFilter: plan.accountFilter))

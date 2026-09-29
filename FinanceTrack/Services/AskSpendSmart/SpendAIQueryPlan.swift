@@ -167,7 +167,7 @@ enum SpendAIQueryResult: Sendable, Equatable {
     case budgetSettings(AskSpendSmartToolContext.BudgetSettingsResult)
     case weeklyStatus(AskSpendSmartToolContext.WeeklyStatusResult)
     case monthlyPlanStatus(AskSpendSmartToolContext.FinancialSummaryResult)
-    case transactionList(AskSpendSmartToolContext.TransactionSearchResult)
+    case transactionList(AskSpendSmartToolContext.TransactionSearchResult, operation: SpendAIOperation, dateRangeLabel: String)
     case accountBalances([AskSpendSmartToolContext.AccountBalanceResult])
     case manualRegisters([AskSpendSmartToolContext.ManualRegisterResult])
     case billsStatus(AskSpendSmartToolContext.BillsStatusResult)

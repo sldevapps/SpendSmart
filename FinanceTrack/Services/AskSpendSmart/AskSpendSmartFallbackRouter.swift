@@ -86,6 +86,8 @@ enum AskSpendSmartFallbackRouter {
             || normalized.contains("which transaction") || normalized.contains("what transaction")
             || normalized.contains("what are") || normalized.contains("what were")
             || normalized.contains("break down") || normalized.contains("breakdown") || normalized.contains("itemize")
+            || normalized.contains("for each") || normalized.contains("each one") || normalized.contains("of each")
+            || normalized.contains("every one") || normalized.contains("individual") || normalized.contains("amounts")
         let hasAmount = normalized.contains("how much")
         let hasTotalWord = normalized.contains("total")
 
@@ -127,76 +129,18 @@ enum AskSpendSmartFallbackRouter {
     // MARK: - Date-range recognition (rolling windows are LOCAL to this router — see this type's
     // own header on why `DateRangeHelper` itself is never modified for this)
 
-    private static func parseDateRange(_ normalized: String, now: Date, calendar: Calendar) -> (DateInterval?, String) {
-        if normalized.contains("yesterday") {
-            let yesterday = calendar.date(byAdding: .day, value: -1, to: now) ?? now
-            return (DateRangeHelper.dayRangeContaining(yesterday, calendar: calendar), "yesterday")
-        }
-        if normalized.contains("today") {
-            return (DateRangeHelper.dayRangeContaining(now, calendar: calendar), "today")
-        }
-        if containsAny(normalized, ["past two weeks", "last two weeks", "past 2 weeks", "last 2 weeks", "last 14 days", "past 14 days", "two weeks ago", "2 weeks ago"]) {
-            return (rollingDays(14, endingAt: now, calendar: calendar), "the past 14 days")
-        }
-        if let days = matchExplicitDayCount(normalized) {
-            return (rollingDays(days, endingAt: now, calendar: calendar), "the past \(days) days")
-        }
-        if containsAny(normalized, ["past week", "last 7 days", "past 7 days"]) {
-            return (rollingDays(7, endingAt: now, calendar: calendar), "the past 7 days")
-        }
-        if normalized.contains("this week") {
-            // NOTE: deliberately `weekRangeContaining(now, ...)`, never `currentWeekRange()` —
-            // that convenience overload hardcodes `Date.now` internally and would silently ignore
-            // the `now` this router was given (making both this router and any test of it
-            // non-deterministic). `weekStartsOnSunday: true` matches `currentWeekRange`'s own
-            // default; this router has no access to the user's actual weekday preference and a
-            // wrong week-boundary choice here only affects THIS one phrase's date filter, never
-            // any real budget calculation.
-            return (DateRangeHelper.weekRangeContaining(now, weekStartsOnSunday: true, calendar: calendar), "this week")
-        }
-        if normalized.contains("last week") {
-            let currentWeek = DateRangeHelper.weekRangeContaining(now, weekStartsOnSunday: true, calendar: calendar)
-            guard let start = calendar.date(byAdding: .day, value: -7, to: currentWeek.start),
-                  let end = calendar.date(byAdding: .day, value: -7, to: currentWeek.end) else {
-                return (nil, "all time")
-            }
-            return (DateInterval(start: start, end: end), "last week")
-        }
-        if normalized.contains("this month") {
-            return (DateRangeHelper.monthRangeContaining(now, calendar: calendar), "this month")
-        }
-        if normalized.contains("last month") {
-            return (DateRangeHelper.lastMonthRange(relativeTo: now, calendar: calendar), "last month")
-        }
-        if normalized.contains("quarter") {
-            return (DateRangeHelper.quarterRangeContaining(now, calendar: calendar), "this quarter")
-        }
-        return (nil, "all time")
+    private static func parseDateRange(
+        _ normalized: String,
+        now: Date,
+        calendar: Calendar,
+        weekStartsOnSunday: Bool = true,
+        priorRange: DateInterval? = nil
+    ) -> (DateInterval?, String) {
+        SpendAIDateRangeResolver.resolve(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, priorRange: priorRange)
     }
 
     private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
         needles.contains { text.contains($0) }
-    }
-
-    /// Matches "last N days" / "past N days" for an arbitrary N not already covered by a named
-    /// phrase above (e.g. "past 10 days").
-    private static func matchExplicitDayCount(_ normalized: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?:past|last)\s+(\d+)\s+days"#) else { return nil }
-        let range = NSRange(normalized.startIndex..., in: normalized)
-        guard let match = regex.firstMatch(in: normalized, range: range),
-              let numberRange = Range(match.range(at: 1), in: normalized) else { return nil }
-        return Int(normalized[numberRange])
-    }
-
-    /// A rolling `days`-calendar-day window ENDING TODAY, INCLUSIVE — e.g. `days: 14` spans today
-    /// and the 13 days before it. Half-open `[startOfDay, startOfDayAfterToday)`, always in the
-    /// LOCAL calendar/time zone (never UTC, which could shift a local transaction to the wrong
-    /// side of the boundary) — matching this phase's own explicit "past two weeks" semantics.
-    private static func rollingDays(_ days: Int, endingAt referenceDate: Date, calendar: Calendar) -> DateInterval {
-        let startOfToday = calendar.startOfDay(for: referenceDate)
-        let endExclusive = calendar.date(byAdding: .day, value: 1, to: startOfToday) ?? startOfToday
-        let start = calendar.date(byAdding: .day, value: -(max(days, 1) - 1), to: startOfToday) ?? startOfToday
-        return DateInterval(start: start, end: endExclusive)
     }
 
     // MARK: - Deterministic response formatting
@@ -266,8 +210,29 @@ enum AskSpendSmartFallbackRouter {
     /// "how many Budget Exclusions do I have" (Budget Exclusions itself). Not an exhaustive NLP
     /// classifier — a narrow, high-precision reliability layer per Phase E's own "high-confidence"
     /// framing; anything genuinely ambiguous is intentionally left for Apple's model to plan.
-    static func routeGeneralized(_ text: String, now: Date, calendar: Calendar = .current, followUp: SpendAIFollowUpContext? = nil) -> SpendAIQueryPlan? {
+    static func routeGeneralized(
+        _ text: String,
+        now: Date,
+        calendar: Calendar = .current,
+        followUp: SpendAIFollowUpContext? = nil,
+        weekStartsOnSunday: Bool = true
+    ) -> SpendAIQueryPlan? {
         let normalized = text.lowercased()
+
+        // Doubting a transaction answer ("you're saying I had 59?") or narrowing it ("just Monday to
+        // Friday") re-runs the SAME transaction query with the prior range, refined by any new
+        // wording. It is never turned into a merchant or amount search.
+        if let followUp, followUp.domain == .transactions,
+           !matchesBudgetExclusionsDomain(normalized),
+           isTransactionChallenge(normalized) || SpendAIDateRangeResolver.containsWeekdaySpan(normalized) {
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, priorRange: followUp.dateRange)
+            return SpendAIQueryPlan(
+                domain: .transactions,
+                operation: .all,
+                dateRange: range ?? followUp.dateRange,
+                dateRangeLabel: range != nil ? label : followUp.dateRangeLabel
+            )
+        }
 
         // Follow-ups ("what was the total?", "how much are they?") with no domain wording of
         // their own inherit the PRIOR domain/date range — Phase L's own explicit requirement.
@@ -290,7 +255,7 @@ enum AskSpendSmartFallbackRouter {
 
         if matchesBudgetExclusionsDomain(normalized) {
             let matchedOperation = matchOperationKeyword(normalized)
-            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar)
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(
                 domain: .budgetExclusions,
                 operation: generalizedOperation(from: matchedOperation ?? .both, domain: .budgetExclusions),
@@ -313,14 +278,6 @@ enum AskSpendSmartFallbackRouter {
             return SpendAIQueryPlan(domain: .autoCalculate, operation: .status)
         }
 
-        if containsAny(normalized, ["register", "manual account", "manual checking", "check number"]) {
-            return SpendAIQueryPlan(domain: .manualAccounts, operation: .status, accountFilter: extractAccountName(normalized))
-        }
-
-        if normalized.contains("balance") || containsAny(normalized, ["connected account", "last updated", "connection status"]) {
-            return SpendAIQueryPlan(domain: .connectedAccounts, operation: .status, accountFilter: extractAccountName(normalized))
-        }
-
         // "Monthly Plan"-flavored phrasing is checked BEFORE the generic Bills keyword, so "how
         // much can I spend this month after bills and savings" (a Monthly Plan question that
         // happens to mention "bills") isn't misrouted to the Bills domain.
@@ -341,11 +298,11 @@ enum AskSpendSmartFallbackRouter {
         }
 
         if normalized.contains("spent on"), let category = extractAfter(normalized, phrase: "spent on") {
-            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar)
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(domain: .categories, operation: .summary, dateRange: range, dateRangeLabel: label, categoryFilter: category)
         }
         if normalized.contains("categor") {
-            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar)
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(domain: .categories, operation: .summary, dateRange: range, dateRangeLabel: label)
         }
 
@@ -354,20 +311,66 @@ enum AskSpendSmartFallbackRouter {
         }
 
         if normalized.contains("spent at"), let merchant = extractAfter(normalized, phrase: "spent at") {
-            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar)
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(domain: .transactions, operation: .search, dateRange: range, dateRangeLabel: label, merchantFilter: merchant)
         }
 
-        let explicitDateRange = parseExplicitDate(normalized, now: now, calendar: calendar)
-        let exactAmount = extractDollarAmount(normalized)
-        if containsAny(normalized, ["transaction", "purchase", "charge", "merchant", "find my"]) || explicitDateRange != nil || exactAmount != nil {
-            let (fallbackRange, fallbackLabel) = parseDateRange(normalized, now: now, calendar: calendar)
-            let range = explicitDateRange ?? fallbackRange
-            let label = explicitDateRange != nil ? "that date" : fallbackLabel
-            return SpendAIQueryPlan(domain: .transactions, operation: .search, dateRange: range, dateRangeLabel: label, exactAmount: exactAmount)
+        // DOMAIN VS SCOPE — "connected accounts"/"Wells Fargo"/"my checking account" name WHERE to
+        // look, not WHAT the user is asking for. A question that is clearly about transactions (the
+        // word "transaction" itself, "purchase"/"charge"/"deposit"/"spend"/"bought"/"activity", an
+        // explicit date or date range, or an exact dollar amount) is the transactions domain even
+        // when it also names an account/institution — the named account becomes `accountFilter`,
+        // never the domain. Checked here, AFTER every more specific domain above (Monthly Plan,
+        // Bills, Savings, Quick Stats, Categories, Weekly all still win on their own wording, since
+        // several of them also use "spend"/"spent") but BEFORE the register/balance checks below —
+        // this is what fixes the real physical-device failure: "show me all transactions on my
+        // connected accounts..." used to be caught by the "connected account" balance keyword before
+        // ever reaching a transaction check at all. Every `.transactions` plan is ALREADY
+        // connected-accounts-only at the registry layer (`SpendAIDataRegistry.execute`'s own
+        // `connectedAccountsOnly: true`), so "connected accounts" needs no separate scope field on
+        // the plan — it is simply redundant, correct scope information once the domain is right.
+        if let plan = transactionDomainPlan(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday) {
+            return plan
+        }
+
+        if containsAny(normalized, ["register", "manual account", "manual checking", "check number"]) {
+            return SpendAIQueryPlan(domain: .manualAccounts, operation: .status, accountFilter: extractAccountName(normalized))
+        }
+
+        if normalized.contains("balance") || containsAny(normalized, ["connected account", "last updated", "connection status"]) {
+            return SpendAIQueryPlan(domain: .connectedAccounts, operation: .status, accountFilter: extractAccountName(normalized))
         }
 
         return nil
+    }
+
+    /// Domain-defining transaction wording ("transaction", "purchase", "charge", "deposit",
+    /// "spend"/"spent", "bought"/"buy", "activity", "find my"/"merchant"), an explicit calendar date
+    /// or range, or an exact dollar amount — any of these means the user wants a transaction lookup,
+    /// regardless of what account/institution/scope phrase ALSO appears in the same sentence. Any
+    /// named institution ("Wells Fargo", "Amex", "checking") becomes `accountFilter`; a bare
+    /// "connected account(s)" phrase names no specific institution and needs no filter at all, since
+    /// `.transactions` is already connected-accounts-only.
+    private static let transactionIntentWords = [
+        "transaction", "purchase", "charge", "merchant", "find my", "activity",
+        "spend", "spent", "bought", "buy", "deposit"
+    ]
+
+    private static func transactionDomainPlan(_ normalized: String, now: Date, calendar: Calendar, weekStartsOnSunday: Bool) -> SpendAIQueryPlan? {
+        let explicitDateRange = parseExplicitDate(normalized, now: now, calendar: calendar)
+        let exactAmount = extractTransactionAmount(normalized)
+        guard containsAny(normalized, transactionIntentWords) || explicitDateRange != nil || exactAmount != nil else { return nil }
+        let (fallbackRange, fallbackLabel) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
+        let range = explicitDateRange ?? fallbackRange
+        let label = explicitDateRange != nil ? "that date" : fallbackLabel
+        return SpendAIQueryPlan(
+            domain: .transactions,
+            operation: generalizedOperation(from: matchOperationKeyword(normalized) ?? .list, domain: .transactions),
+            dateRange: range,
+            dateRangeLabel: label,
+            accountFilter: extractAccountName(normalized),
+            exactAmount: exactAmount
+        )
     }
 
     // MARK: - Several asks in one question
@@ -377,12 +380,19 @@ enum AskSpendSmartFallbackRouter {
     /// unless there are at least two parts AND every part routes to a plan by itself, so a question
     /// that only looks like two asks (one clause with no subject of its own) is left to the ordinary
     /// single-plan path rather than guessed at.
-    static func routeMultiple(_ text: String, now: Date, calendar: Calendar = .current) -> [SpendAIQueryPlan]? {
+    static func routeMultiple(_ text: String, now: Date, calendar: Calendar = .current, weekStartsOnSunday: Bool = true) -> [SpendAIQueryPlan]? {
+        // One transaction question that already asks for count, itemized rows and a total is a
+        // single compound plan, never several separate asks.
+        if let whole = routeGeneralized(text, now: now, calendar: calendar, followUp: nil, weekStartsOnSunday: weekStartsOnSunday),
+           whole.domain == .transactions,
+           whole.operation == .all || SpendAIDateRangeResolver.hasExplicitDateRange(text.lowercased(), now: now, calendar: calendar) {
+            return nil
+        }
         let parts = splitIntoAsks(text)
         guard parts.count >= 2 else { return nil }
         var plans: [SpendAIQueryPlan] = []
         for part in parts {
-            guard let plan = routeGeneralized(part, now: now, calendar: calendar, followUp: nil),
+            guard let plan = routeGeneralized(part, now: now, calendar: calendar, followUp: nil, weekStartsOnSunday: weekStartsOnSunday),
                   SpendAIQueryPlanValidator.validate(plan)
             else { return nil }
             plans.append(plan)
@@ -443,6 +453,33 @@ enum AskSpendSmartFallbackRouter {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Wording that questions or double-checks the previous answer rather than asking something new.
+    private static func isTransactionChallenge(_ normalized: String) -> Bool {
+        containsAny(normalized, [
+            "you're saying", "you are saying", "youre saying", "you said", "are you sure", "is that right",
+            "is that correct", "that many", "really", "double check", "double-check", "verify",
+            "doesn't seem right", "does not seem right", "that can't be", "you're telling me"
+        ])
+    }
+
+    /// A dollar amount for a transaction search. A bare count like the 59 in "59 transactions" is
+    /// NOT an amount: it needs a "$", cents, or the word dollars.
+    private static func extractTransactionAmount(_ normalized: String) -> Decimal? {
+        let patterns = [
+            #"\$\s?([0-9][0-9,]*(?:\.[0-9]{1,2})?)"#,
+            #"\b([0-9]+\.[0-9]{2})\b"#,
+            #"\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:dollars|bucks)\b"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
+                  let numberRange = Range(match.range(at: 1), in: normalized) else { continue }
+            let cleaned = normalized[numberRange].replacingOccurrences(of: ",", with: "")
+            if let value = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")) { return value }
+        }
+        return nil
+    }
+
     /// Extracts the first dollar figure mentioned, e.g. "$34.75" or "1,000" → `1000`. Used for
     /// both an exact-transaction-amount filter and a hypothetical-scenario amount.
     private static func extractDollarAmount(_ normalized: String) -> Decimal? {
@@ -457,6 +494,7 @@ enum AskSpendSmartFallbackRouter {
     /// Explicit "August 23"-style single-day dates (Phase K's own required "explicit month/day"
     /// support). Resolves against `now`'s year — this router has no year context beyond that.
     private static func parseExplicitDate(_ normalized: String, now: Date, calendar: Calendar) -> DateInterval? {
+        if let range = SpendAIDateRangeResolver.explicitDateRange(normalized, now: now, calendar: calendar) { return range }
         let monthNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
         for (index, month) in monthNames.enumerated() {
             guard let monthRange = normalized.range(of: month) else { continue }

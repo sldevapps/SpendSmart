@@ -17,8 +17,8 @@ enum SpendAIResultFormatter {
             return formatWeeklyStatus(weekly)
         case .monthlyPlanStatus(let summary):
             return formatMonthlyPlanStatus(summary)
-        case .transactionList(let search):
-            return formatTransactionList(search)
+        case .transactionList(let search, let operation, let dateRangeLabel):
+            return formatTransactionList(search, operation: operation, dateRangeLabel: dateRangeLabel)
         case .accountBalances(let balances):
             return formatAccountBalances(balances)
         case .manualRegisters(let registers):
@@ -87,13 +87,70 @@ enum SpendAIResultFormatter {
 
     // MARK: - Transactions
 
-    private static func formatTransactionList(_ search: AskSpendSmartToolContext.TransactionSearchResult) -> String {
-        guard !search.transactions.isEmpty else {
-            return "I found no matching transactions."
+    /// Count, itemized rows and totals all come from `TransactionSearchResult`, which computed them
+    /// over every match. The row cap only limits how many rows are printed, never a count or total.
+    private static func formatTransactionList(_ search: AskSpendSmartToolContext.TransactionSearchResult, operation: SpendAIOperation, dateRangeLabel: String) -> String {
+        let range = rangePhrase(search, fallbackLabel: dateRangeLabel)
+        guard search.totalMatchCount > 0 else {
+            return "I found no matching transactions on your connected accounts \(range)."
         }
-        let lines = search.transactions.prefix(5).map { "\($0.description) — \(money($0.amount)) on \($0.date)" }.joined(separator: "; ")
-        let more = search.truncated ? " (showing \(search.resultsReturned) of \(search.totalMatchCount))" : ""
-        return "I found \(search.totalMatchCount) matching transaction\(search.totalMatchCount == 1 ? "" : "s"): \(lines)\(more)."
+        let count = search.totalMatchCount
+        let noun = "transaction\(count == 1 ? "" : "s")"
+
+        let wantsTotal = [.total, .both, .all, .summary, .compare].contains(operation)
+        let wantsRows = [.list, .all, .search, .explanation].contains(operation)
+
+        if operation == .count {
+            return "You had \(count) \(noun) on your connected accounts \(range)."
+        }
+        if !wantsRows {
+            return "I found \(count) \(noun) on your connected accounts \(range). \(totalsSentence(search))"
+        }
+
+        var lines = ["I found \(count) \(noun) on your connected accounts \(range)."]
+        let ordered = search.transactions.sorted { $0.date < $1.date }
+        var currentDay: String?
+        for row in ordered {
+            if row.date != currentDay {
+                currentDay = row.date
+                lines.append("")
+                lines.append(shortDate(row.date))
+            }
+            var text = "• \(row.description) — \(money(row.amount))"
+            if row.direction == "deposit" { text += " (deposit)" }
+            if row.isPending { text += " (pending)" }
+            lines.append(text)
+        }
+        if search.truncated {
+            lines.append("")
+            lines.append("Showing the most recent \(search.resultsReturned) of \(count); the totals cover all \(count).")
+        }
+        if wantsTotal {
+            lines.append("")
+            lines.append(totalsSentence(search))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func totalsSentence(_ search: AskSpendSmartToolContext.TransactionSearchResult) -> String {
+        let spent = Decimal(string: search.spendingTotal, locale: Locale(identifier: "en_US_POSIX")) ?? 0
+        let deposited = Decimal(string: search.depositTotal, locale: Locale(identifier: "en_US_POSIX")) ?? 0
+        if deposited == 0 { return "Total spent: \(money(search.spendingTotal))" }
+        if spent == 0 { return "Total deposited: \(money(search.depositTotal))" }
+        return "Total spent: \(money(search.spendingTotal)). Total deposited: \(money(search.depositTotal)). Net activity: \(money(search.netTotal))."
+    }
+
+    private static func rangePhrase(_ search: AskSpendSmartToolContext.TransactionSearchResult, fallbackLabel: String) -> String {
+        guard let start = search.appliedRangeStart, let end = search.appliedRangeEnd else { return "across all time" }
+        return start == end ? "on \(shortDate(start))" : "from \(shortDate(start)) through \(shortDate(end))"
+    }
+
+    /// "2026-09-21" becomes "Sep 21".
+    private static func shortDate(_ isoDate: String) -> String {
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let parts = isoDate.split(separator: "-")
+        guard parts.count == 3, let month = Int(parts[1]), let day = Int(parts[2]), (1...12).contains(month) else { return isoDate }
+        return "\(months[month - 1]) \(day)"
     }
 
     // MARK: - Account balances (connected + manual)

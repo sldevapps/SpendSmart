@@ -239,6 +239,11 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let category: String?
         let accountName: String?
         let isPending: Bool
+        /// Stable identity, so a caller can prove no transaction appears twice.
+        let id: String
+        /// "spent" for money out (expense, withdrawal, transfer to savings), otherwise "deposit" —
+        /// the same in/out split the Activity screen's signed total uses.
+        let direction: String
     }
 
     /// Wraps the matched transactions together with match-count metadata, so the assistant can
@@ -252,6 +257,15 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let totalMatchCount: Int
         let resultsReturned: Int
         let truncated: Bool
+        /// First and last calendar day (local, "yyyy-MM-dd") of the date filter that was actually
+        /// applied; `nil` when the search had no date restriction at all.
+        let appliedRangeStart: String?
+        let appliedRangeEnd: String?
+        /// Totals across EVERY match, never just the returned rows: money out, money in, and
+        /// in minus out (the Activity screen's signed convention).
+        let spendingTotal: String
+        let depositTotal: String
+        let netTotal: String
     }
 
     enum PendingFilter: Sendable, Equatable {
@@ -301,12 +315,16 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         merchant: String?,
         category: String?,
         pendingFilter: PendingFilter,
-        resultLimit: Int = 50
+        resultLimit: Int = 50,
+        connectedAccountsOnly: Bool = false
     ) -> TransactionSearchResult {
         let normalizedStart = startDate.map { DateRangeHelper.dayRangeContaining($0).start }
         let normalizedEnd = endDate.map { DateRangeHelper.dayRangeContaining($0).end }
 
-        let matches = transactions.filter { transaction in
+        // SpendAI transaction questions look at connected-account (Plaid) activity only: register
+        // entries and dashboard-entered expenses are not part of the answer.
+        let pool = connectedAccountsOnly ? transactions.filter { $0.source == .plaid } : transactions
+        let matches = Self.uniqueTransactionsForQuery(pool).filter { transaction in
             if let normalizedStart, transaction.date < normalizedStart { return false }
             if let normalizedEnd, transaction.date >= normalizedEnd { return false }
             if let exactAmount, !AskSpendSmartAmountMatch.matches(transaction.amount, exactAmount) { return false }
@@ -323,28 +341,80 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
             return true
         }
 
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withFullDate]
-        let sorted = matches.sorted { $0.date > $1.date }
+        let sorted = matches.sorted { lhs, rhs in
+            lhs.date != rhs.date ? lhs.date > rhs.date : lhs.id.uuidString < rhs.id.uuidString
+        }
         let limited = Array(sorted.prefix(resultLimit))
         let results = limited.map { transaction in
             TransactionResult(
-                date: dateFormatter.string(from: transaction.date),
+                date: Self.localDateString(transaction.date),
                 amount: AskSpendSmartMoneyFormat.string(transaction.amount),
                 type: transaction.type.rawValue,
                 description: transaction.displayName,
                 category: transaction.category?.name,
                 accountName: resolvedAccountName(for: transaction),
-                isPending: transaction.isPending
+                isPending: transaction.isPending,
+                id: transaction.id.uuidString,
+                direction: Self.isMoneyOut(transaction.type) ? "spent" : "deposit"
             )
         }
+
+        var spent = Decimal(0)
+        var deposited = Decimal(0)
+        for transaction in matches {
+            if Self.isMoneyOut(transaction.type) { spent += transaction.amount } else { deposited += transaction.amount }
+        }
+
         return TransactionSearchResult(
             transactions: results,
             totalMatchCount: matches.count,
             resultsReturned: results.count,
-            truncated: matches.count > results.count
+            truncated: matches.count > results.count,
+            appliedRangeStart: normalizedStart.map(Self.localDateString),
+            appliedRangeEnd: normalizedEnd.map { Self.localDateString(Calendar.current.date(byAdding: .day, value: -1, to: $0) ?? $0) },
+            spendingTotal: AskSpendSmartMoneyFormat.string(spent),
+            depositTotal: AskSpendSmartMoneyFormat.string(deposited),
+            netTotal: AskSpendSmartMoneyFormat.string(deposited - spent)
         )
     }
+
+    /// Money leaving an account, matching `signedActivityAmount` on the Activity screen.
+    private static func isMoneyOut(_ type: TransactionType) -> Bool {
+        switch type {
+        case .expense, .transferWithdrawal, .transferToSavings: return true
+        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment: return false
+        }
+    }
+
+    /// "yyyy-MM-dd" in the device's local calendar, so an evening purchase is never shown on the
+    /// next day the way a UTC formatter would.
+    static func localDateString(_ date: Date) -> String {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    /// One row per real transaction. Drops a repeated id, a repeated connected-account
+    /// `externalTransactionId`, and a register copy of a connected transaction that is itself
+    /// present (`importedFromTransactionId`). Never merges rows just because amount, merchant or
+    /// date match.
+    static func uniqueTransactionsForQuery(_ all: [FinanceTransaction]) -> [FinanceTransaction] {
+        let presentIds = Set(all.map(\.id))
+        var seenIds = Set<UUID>()
+        var seenExternalIds = Set<String>()
+        var unique: [FinanceTransaction] = []
+        unique.reserveCapacity(all.count)
+        for transaction in all {
+            guard seenIds.insert(transaction.id).inserted else { continue }
+            if let sourceId = transaction.importedFromTransactionId, presentIds.contains(sourceId) { continue }
+            if transaction.source == .plaid, let externalId = transaction.externalTransactionId, !externalId.isEmpty,
+               !seenExternalIds.insert(externalId).inserted { continue }
+            unique.append(transaction)
+        }
+        return unique
+    }
+
+    /// The Budget Settings week-start preference, for resolving "this week"/"last week".
+    var weekStartsOnSundayPreference: Bool { weekStartsOnSunday }
 
     /// TRANSACTION SEARCH RELIABILITY FIX — the DISPLAYED account name for a connected/Plaid
     /// transaction must be its own specific Plaid-reported name (e.g. "Chase Checking"), matching

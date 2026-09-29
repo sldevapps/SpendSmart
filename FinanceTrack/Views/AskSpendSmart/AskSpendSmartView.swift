@@ -20,6 +20,7 @@ struct AskSpendSmartView: View {
     @Query private var savingsEntries: [SavingsEntry]
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PlaidConnectionManager.self) private var plaidConnection
     @Environment(AuthenticationService.self) private var authService
 
@@ -104,6 +105,15 @@ struct AskSpendSmartView: View {
         }
         .onDisappear {
             voiceInput.stopListening()
+        }
+        // ONE QUESTION PER LISTENING SESSION — backgrounding the app must never leave the
+        // microphone running, and returning to the foreground must never auto-resume it; the only
+        // way a new session starts is the user explicitly tapping "Ask another question"/the mic
+        // icon, same as after any other answer.
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                voiceInput.stopListening()
+            }
         }
     }
 
@@ -375,25 +385,30 @@ struct AskSpendSmartView: View {
         )
     }
 
-    /// ASK-ANOTHER-QUESTION + SESSION HISTORY — after the answer arrives, this is the ONE place
-    /// that (1) persists the updated conversation (`AskSpendSmartConversationStore`, current
-    /// calendar day only) and (2) resumes voice listening for a follow-up if the permission is
-    /// still authorized — both the typed-question path (`inputBar`) and the voice-question path
-    /// (`startVoiceListening`'s auto-submit closure) route through this single function, so neither
-    /// persistence nor voice-resume needs a second implementation.
+    /// ONE QUESTION PER LISTENING SESSION — both the typed-question path (`inputBar`) and the
+    /// voice-question path (`startVoiceListening`'s auto-submit closure) route through this single
+    /// function, so persistence never needs a second implementation. `inputMode` is deliberately
+    /// left untouched here: `startVoiceListening` already stops the microphone (via
+    /// `SpendAIVoiceInputService.stopListening`, called synchronously before this function's voice
+    /// caller ever runs) and the mode itself (`.voice` vs `.keyboard`) already reflects how THIS
+    /// question was asked, which is exactly what should still be showing once the answer arrives —
+    /// the compact `voiceInputBar`'s idle "Ask another question…" state for a voice turn, the plain
+    /// `inputBar` for a typed one. This function must never itself call `startVoiceListening` —
+    /// doing so used to restart the microphone the instant every answer arrived, so a voice
+    /// conversation never actually stopped listening; the ONLY way a new listening session may
+    /// begin now is the user explicitly tapping "Ask another question" (`voiceInputBar`) or the
+    /// mic icon (`inputBar`/`voiceListeningView`'s own buttons already call `startVoiceListening`
+    /// directly). Never restarting here is also what keeps a typed question from ever grabbing the
+    /// microphone for its own next turn.
     private func send(_ conversationModel: AskSpendSmartConversationModel) {
         guard canSubmit(conversationModel) else { return }
         let text = inputText
         inputText = ""
         dismissKeyboard()
-        inputMode = .keyboard
         let freshContext = currentToolContext()
         Task {
             await conversationModel.send(text, context: freshContext)
             conversationStore.save(conversationModel.messages, userId: authService.currentUserId)
-            if voiceInput.currentPermissionState() == .authorized {
-                startVoiceListening(conversationModel)
-            }
         }
     }
 

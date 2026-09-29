@@ -47,7 +47,7 @@ enum SpendAIQueryOrchestrator {
     ) async throws -> Outcome {
         // 0. A question with several distinct asks is answered part by part, each through the same
         // deterministic path, and the answers are put together in the order asked.
-        if let plans = AskSpendSmartFallbackRouter.routeMultiple(question, now: now), plans.count >= 2 {
+        if let plans = AskSpendSmartFallbackRouter.routeMultiple(question, now: now, weekStartsOnSunday: context.weekStartsOnSundayPreference), plans.count >= 2 {
             let outcomes = plans.map { execute($0, context: context) }
             return Outcome(
                 answer: outcomes.map(\.answer).joined(separator: "\n\n"),
@@ -57,7 +57,7 @@ enum SpendAIQueryOrchestrator {
 
         // 1. High-confidence local classification FIRST (Phase D's own preferred order) — fast,
         // free, and doesn't depend on the model's own tool-selection/planning judgment at all.
-        if let plan = AskSpendSmartFallbackRouter.routeGeneralized(question, now: now, followUp: followUp) {
+        if let plan = AskSpendSmartFallbackRouter.routeGeneralized(question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference) {
             return execute(plan, context: context)
         }
 
@@ -70,7 +70,30 @@ enum SpendAIQueryOrchestrator {
             let reply = try await wording.plainReply(to: question)
             return Outcome(answer: reply, followUp: followUp)
         }
-        return execute(plan, context: context)
+        return execute(
+            deterministicallyDated(plan, question: question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference),
+            context: context
+        )
+    }
+
+    /// The model only classifies. Where the question's own wording resolves to a date range, that
+    /// deterministic range replaces whatever dates the model wrote down for date-driven domains.
+    private static func deterministicallyDated(
+        _ plan: SpendAIQueryPlan,
+        question: String,
+        now: Date,
+        followUp: SpendAIFollowUpContext?,
+        weekStartsOnSunday: Bool
+    ) -> SpendAIQueryPlan {
+        guard plan.domain == .transactions || plan.domain == .categories else { return plan }
+        let (range, label) = SpendAIDateRangeResolver.resolve(
+            question.lowercased(), now: now, calendar: .current, weekStartsOnSunday: weekStartsOnSunday, priorRange: followUp?.dateRange
+        )
+        guard let range else { return plan }
+        var dated = plan
+        dated.dateRange = range
+        dated.dateRangeLabel = label
+        return dated
     }
 
     private static func execute(_ plan: SpendAIQueryPlan, context: AskSpendSmartToolContext) -> Outcome {
