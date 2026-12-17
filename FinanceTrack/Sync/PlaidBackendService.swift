@@ -468,7 +468,21 @@ struct SupabasePlaidBackendService: PlaidBackendService {
     // MARK: - Networking
 
     private func post<Body: Encodable, Response: Decodable>(_ path: String, body: Body) async throws -> Response {
+        // PHYSICAL-DEVICE DIAGNOSTIC PHASE — only `create-link-token`'s two call sites
+        // (`createLinkToken`/`createUpdateLinkToken`) are the ones the Add Account freeze report
+        // is actually about, but recording every `post` call here (keyed by `path`, DEBUG-only) is
+        // harmless and means this same instrumentation covers a future report about a different
+        // endpoint with zero extra code. See `PlaidLinkDiagnostics`'s own header for the closed
+        // set of safe fields this can ever record.
+        #if DEBUG
+        let isLinkTokenCall = path == "create-link-token"
+        if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.requestingLinkToken) }
+        #endif
+
         guard let baseURL else {
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "not_configured") }
+            #endif
             throw PlaidBackendError.notConfigured
         }
 
@@ -478,8 +492,14 @@ struct SupabasePlaidBackendService: PlaidBackendService {
         // not a formality. No session means no call — fail locally with `.unauthorized` instead
         // of sending a request that would just get a 401 back.
         guard let accessToken = try? await accessTokenProvider(), !accessToken.isEmpty else {
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "unauthorized") }
+            #endif
             throw PlaidBackendError.unauthorized
         }
+        #if DEBUG
+        if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.sessionReady) }
+        #endif
 
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
@@ -489,6 +509,9 @@ struct SupabasePlaidBackendService: PlaidBackendService {
 
         let (data, urlResponse) = try await session.data(for: request)
         guard let httpResponse = urlResponse as? HTTPURLResponse else {
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "invalid_response") }
+            #endif
             throw PlaidBackendError.invalidResponse
         }
         #if DEBUG
@@ -496,9 +519,13 @@ struct SupabasePlaidBackendService: PlaidBackendService {
         // Never the Authorization header either, obviously.
         print("[PlaidBackend] \(path) HTTP status: \(httpResponse.statusCode)")
         print("[PlaidBackend] \(path) response byte count: \(data.count)")
+        if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.linkTokenResponseReceived, httpStatus: httpResponse.statusCode) }
         #endif
 
         if httpResponse.statusCode == 401 {
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, httpStatus: 401, errorCategory: "unauthorized") }
+            #endif
             throw PlaidBackendError.unauthorized
         }
         if httpResponse.statusCode == 409 {
@@ -506,12 +533,18 @@ struct SupabasePlaidBackendService: PlaidBackendService {
             // response — see `PlaidBackendError.requiresReauth`'s doc comment. Every other
             // function either never returns 409 or has no meaningful distinction to make here, so
             // this check is safe to apply globally rather than per-endpoint.
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, httpStatus: 409, errorCategory: "requires_reauth") }
+            #endif
             throw PlaidBackendError.requiresReauth
         }
         if httpResponse.statusCode == 429 {
             // `refresh-connected-account`'s "today's 2-refresh allowance for this account is
             // already used" response — see `PlaidBackendError.rateLimited`'s doc comment. No other
             // function returns 429, so this check is safe to apply globally.
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, httpStatus: 429, errorCategory: "rate_limited") }
+            #endif
             throw PlaidBackendError.rateLimited
         }
 
@@ -520,17 +553,25 @@ struct SupabasePlaidBackendService: PlaidBackendService {
         // response never attempts `BackendErrorBody`.
         guard (200...299).contains(httpResponse.statusCode) else {
             let message = (try? JSONDecoder().decode(BackendErrorBody.self, from: data).error) ?? "Unknown error"
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, httpStatus: httpResponse.statusCode, errorCategory: "server") }
+            #endif
             throw PlaidBackendError.server(status: httpResponse.statusCode, message: message)
         }
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
-            return try decoder.decode(Response.self, from: data)
+            let decoded = try decoder.decode(Response.self, from: data)
+            #if DEBUG
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.linkTokenDecoded) }
+            #endif
+            return decoded
         } catch let decodingError as DecodingError {
             #if DEBUG
             print("[PlaidBackend] \(path) success response decoded: false")
             logDecodingError(decodingError, path: path)
+            if isLinkTokenCall { PlaidLinkDiagnostics.shared.record(.failed, httpStatus: httpResponse.statusCode, errorCategory: "decoding") }
             #endif
             throw decodingError
         }

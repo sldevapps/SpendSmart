@@ -46,9 +46,9 @@ enum LegacyDataMigrator {
             accountMap: accountMap,
             categoryMap: categoryMap
         )
-        try copyIncomeSources(from: legacyContext, into: destinationContext, ownerUserID: userID)
+        try copyIncomeSources(from: legacyContext, into: destinationContext, ownerUserID: userID, accountMap: accountMap)
         try copyBudgetSettings(from: legacyContext, into: destinationContext)
-        try copyMonthlyPlanSettings(from: legacyContext, into: destinationContext, ownerUserID: userID)
+        try copyMonthlyPlanSettings(from: legacyContext, into: destinationContext, ownerUserID: userID, accountMap: accountMap)
 
         try destinationContext.save()
     }
@@ -191,7 +191,8 @@ enum LegacyDataMigrator {
                 note: legacy.note,
                 createdAt: legacy.createdAt,
                 updatedAt: legacy.updatedAt,
-                ownerUserID: userID
+                ownerUserID: userID,
+                planAccount: legacy.planAccount.flatMap { accountMap[$0.id] }
             )
             destinationContext.insert(copy)
             map[legacy.id] = copy
@@ -201,7 +202,8 @@ enum LegacyDataMigrator {
     private static func copyIncomeSources(
         from legacyContext: ModelContext,
         into destinationContext: ModelContext,
-        ownerUserID userID: UUID
+        ownerUserID userID: UUID,
+        accountMap: [UUID: Account]
     ) throws {
         var map = try existingMap(IncomeSource.self, in: destinationContext, id: \.id)
         let legacyRows = try legacyContext.fetch(FetchDescriptor<IncomeSource>())
@@ -218,7 +220,8 @@ enum LegacyDataMigrator {
                 note: legacy.note,
                 createdAt: legacy.createdAt,
                 updatedAt: legacy.updatedAt,
-                ownerUserID: userID
+                ownerUserID: userID,
+                account: legacy.account.flatMap { accountMap[$0.id] }
             )
             destinationContext.insert(copy)
             map[legacy.id] = copy
@@ -253,7 +256,8 @@ enum LegacyDataMigrator {
     private static func copyMonthlyPlanSettings(
         from legacyContext: ModelContext,
         into destinationContext: ModelContext,
-        ownerUserID userID: UUID
+        ownerUserID userID: UUID,
+        accountMap: [UUID: Account]
     ) throws {
         var map = try existingMap(MonthlyPlanSettings.self, in: destinationContext, id: \.id)
         let legacyRows = try legacyContext.fetch(FetchDescriptor<MonthlyPlanSettings>())
@@ -266,7 +270,8 @@ enum LegacyDataMigrator {
                 autoUpdateWeeklyBudgetFromPlan: legacy.autoUpdateWeeklyBudgetFromPlan,
                 createdAt: legacy.createdAt,
                 updatedAt: legacy.updatedAt,
-                ownerUserID: userID
+                ownerUserID: userID,
+                account: legacy.account.flatMap { accountMap[$0.id] }
             )
             destinationContext.insert(copy)
             map[legacy.id] = copy

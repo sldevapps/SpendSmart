@@ -84,6 +84,9 @@ struct ExpenseListView: View {
 
     @Query(sort: \FinanceTransaction.date, order: .reverse) private var transactions: [FinanceTransaction]
     @Query private var settingsList: [BudgetSettings]
+    /// ACCOUNT VIEW ORDER PHASE — same deterministic sort `DashboardView`/`WeeklyBudgetView` use
+    /// for the analogous query.
+    @Query(sort: \FavoritesSettings.id) private var favoritesSettingsList: [FavoritesSettings]
     @Environment(PrivacyModeManager.self) private var privacyMode
     @Environment(PlaidConnectionManager.self) private var plaidConnection
     @Environment(\.modelContext) private var modelContext
@@ -95,6 +98,10 @@ struct ExpenseListView: View {
     @State private var isPresentingAskSpendSmart = false
     /// ACTIVITY REGISTER IMPORT — Select/Cancel toggle, connected-account transactions only.
     @State private var isSelectingTransactions = false
+    /// ACTIVITY CALCULATE ENTRIES — separate from register-import selection; any listed entry can be ticked.
+    @State private var isCalculatingEntries = false
+    @State private var calculateSession = RegisterCalculateSession()
+    @State private var isPresentingCalculateResults = false
     /// The `FinanceTransaction.id`s of the currently selected connected transactions. Cleared
     /// automatically whenever `effectiveSource` changes (see `.onChange` in `body`) — selection
     /// never silently carries to a different source account, per this phase's explicit rule.
@@ -106,6 +113,9 @@ struct ExpenseListView: View {
     @State private var customRangeEnd: Date = .now
     @State private var transactionPendingDeletion: FinanceTransaction?
     @State private var isPresentingDeletionError = false
+    /// ACTIVITY DEFAULT ACCOUNT PHASE — presents `ActivityDefaultAccountView`, the gear icon beside
+    /// the "Account" label.
+    @State private var isPresentingActivityDefaultPicker = false
     /// nil means "no explicit in-screen choice yet" — `effectiveSource` falls back to whatever
     /// was passed in via `init(initialTab:)`, then to `ActivityTabPresenter.defaultTab`.
     @State private var selectedSource: ActivitySource?
@@ -115,6 +125,8 @@ struct ExpenseListView: View {
     /// the same "load everything, filter by tab" pattern `transactions`/`ActivityTabPresenter`
     /// already use for owned data.
     @State private var sharedActivityViewModel = SharedActivityViewModel()
+    /// Per-redraw memo for the values below that scan the whole history and are read many times per redraw — see `ActivityPassCache`.
+    @State private var passCache = ActivityPassCache()
 
     /// `initialTab` lets a caller (the Dashboard's "More" action) open this screen with a
     /// specific source already selected — never required, so every other existing call site
@@ -123,10 +135,17 @@ struct ExpenseListView: View {
         self.initialTab = initialTab
     }
 
+    /// Screenshot-harness entry: the same screen, opened straight into Calculate Entries with this session.
+    init(previewCalculateSession: RegisterCalculateSession) {
+        self.init(initialTab: nil)
+        _calculateSession = State(initialValue: previewCalculateSession)
+        _isCalculatingEntries = State(initialValue: true)
+    }
+
     private var settings: BudgetSettings? { settingsList.first }
 
     private var ownedTabs: [ActivityTab] {
-        ActivityTabPresenter.tabs(transactions: transactions, connections: plaidConnection.connections)
+        passCache.ownedTabs { ActivityTabPresenter.tabs(transactions: transactions, connections: plaidConnection.connections) }
     }
 
     private var sharedConnectedAccounts: [SharedConnectedAccountDTO] {
@@ -151,12 +170,35 @@ struct ExpenseListView: View {
     }
 
     private var effectiveSource: ActivitySource {
-        if let selectedSource, sources.contains(selectedSource) { return selectedSource }
-        if let initialTab {
-            let wrapped = ActivitySource.owned(initialTab)
-            if sources.contains(wrapped) { return wrapped }
+        passCache.effectiveSource {
+            if let selectedSource, sources.contains(selectedSource) { return selectedSource }
+            if let initialTab {
+                let wrapped = ActivitySource.owned(initialTab)
+                if sources.contains(wrapped) { return wrapped }
+            }
+            return .owned(defaultOwnedTab)
         }
-        return .owned(ActivityTabPresenter.defaultTab(tabs: ownedTabs))
+    }
+
+    /// ACTIVITY DEFAULT ACCOUNT PHASE — only ever consulted here, as the INITIAL selection when
+    /// neither an active in-session choice (`selectedSource`) nor a caller-supplied `initialTab`
+    /// applies — never used to override either of those, so switching accounts mid-session and a
+    /// later data refresh can never snap back to this default.
+    ///
+    /// Fallback order: Scott's explicit `activityDefaultAccountKey` if it still names a real owned
+    /// account; else the first entry in his Account View Order (`orderedAccountKeys`) that still
+    /// names one (a safety net for a stale/never-set default, never a silent promotion of View
+    /// Order into an explicit default he never chose); else the pre-existing canonical
+    /// `ActivityTabPresenter.defaultTab`, unchanged for anyone who has set neither preference.
+    private var defaultOwnedTab: ActivityTab {
+        let favorites = favoritesSettingsList.first
+        if let key = favorites?.activityDefaultAccountKey, let match = ownedTabs.first(where: { $0.id == key }) {
+            return match
+        }
+        for key in favorites?.orderedAccountKeys ?? [] {
+            if let match = ownedTabs.first(where: { $0.id == key }) { return match }
+        }
+        return ActivityTabPresenter.defaultTab(tabs: ownedTabs)
     }
 
     /// ACCOUNT PICKER (Part 1) — alphabetical-by-DISPLAYED-name ordering for the picker's menu
@@ -186,7 +228,7 @@ struct ExpenseListView: View {
     /// computed from the same `@Query`-backed `transactions` array every other Activity
     /// computation already uses, never a second fetch.
     private var alreadyImportedSourceIds: Set<UUID> {
-        RegisterImportService.alreadyImportedSourceIds(in: transactions)
+        passCache.alreadyImportedSourceIds { RegisterImportService.alreadyImportedSourceIds(in: transactions) }
     }
 
     private var selectedSourceTransactions: [FinanceTransaction] {
@@ -194,6 +236,10 @@ struct ExpenseListView: View {
     }
 
     private var selectedInterval: DateInterval {
+        passCache.selectedInterval { computeSelectedInterval() }
+    }
+
+    private func computeSelectedInterval() -> DateInterval {
         switch selectedDateFilter {
         case .thisWeek:
             return DateRangeHelper.currentWeekRange(weekStartsOnSunday: settings?.weekStartsOnSunday ?? true)
@@ -217,13 +263,21 @@ struct ExpenseListView: View {
     /// from before this correction for every owned tab.
     private var filteredTransactions: [FinanceTransaction] {
         guard case .owned(let tab) = effectiveSource else { return [] }
-        return ActivityTabPresenter.transactions(for: tab, in: transactions)
-            .filter { selectedInterval.contains($0.date) }
+        return passCache.filteredTransactions {
+            // Hoisted: this used to rebuild the date interval once per transaction.
+            let interval = selectedInterval
+            return ActivityTabPresenter.transactions(for: tab, in: transactions)
+                .filter { interval.contains($0.date) }
+        }
     }
 
     /// One entry per day with at least one transaction in range, newest first. Unchanged from
     /// before this correction — still only ever built from `filteredTransactions` above.
     private var dailyGroups: [(day: Date, transactions: [FinanceTransaction], total: Decimal)] {
+        passCache.dailyGroups { computeDailyGroups() }
+    }
+
+    private func computeDailyGroups() -> [(day: Date, transactions: [FinanceTransaction], total: Decimal)] {
         guard case .owned(let tab) = effectiveSource else { return [] }
         switch tab {
         case .manual:
@@ -347,20 +401,25 @@ struct ExpenseListView: View {
     /// screen, shared by both the iOS 26+ and pre-26 toolbar branches below (see `body`'s own
     /// `.toolbar` for why two branches exist at all) — factored out so the two branches present
     /// the exact same control instance/action rather than two independently-constructed copies.
+    #if DEBUG
     private var spendAILauncherContent: some View {
         SpendAILauncherControl(glyphSize: 28) {
             isPresentingAskSpendSmart = true
         }
     }
+    #endif
 
     var body: some View {
-        NavigationStack {
+        // Start of a redraw: values memoized for the previous redraw must never be reused.
+        passCache.reset()
+        return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     if sources.count > 1 {
                         accountPickerSection
                     }
                     selectControlRow
+                    if case .owned = effectiveSource { calculateControlRow }
                     filterSection
 
                     if case .owned = effectiveSource {
@@ -375,7 +434,21 @@ struct ExpenseListView: View {
             .safeAreaInset(edge: .bottom) {
                 if !selectedTransactionIDs.isEmpty {
                     selectedActionBar
+                } else if isCalculatingEntries {
+                    CalculateEntriesBar(
+                        calculation: calculateSession.calculation(in: transactions),
+                        counts: calculateSession.counts(visibleEntries: calculatableEntries, allEntries: transactions),
+                        scopeText: "Activity · \(effectiveSource.label) · \(selectedDateFilter.rawValue)",
+                        isPrivacyModeEnabled: privacyMode.isEnabled,
+                        onShowTotals: { isPresentingCalculateResults = true }
+                    )
                 }
+            }
+            .sheet(isPresented: $isPresentingCalculateResults) {
+                CalculateEntriesResultsView(
+                    calculation: calculateSession.calculation(in: transactions),
+                    isPrivacyModeEnabled: privacyMode.isEnabled
+                )
             }
             .onChange(of: effectiveSource) {
                 // ACTIVITY REGISTER IMPORT — selection never silently carries to a different
@@ -419,22 +492,30 @@ struct ExpenseListView: View {
                 // with, so the plain (ungated) `ToolbarItem` below is already circle-free there.
                 // Both branches present the exact same `spendAILauncherContent` — one control,
                 // never a second/duplicate launcher — only the glass-visibility modifier differs.
-                if #available(iOS 26.0, *) {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        spendAILauncherContent
+#if DEBUG
+                    if #available(iOS 26.0, *) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            spendAILauncherContent
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    } else {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            spendAILauncherContent
+                        }
                     }
-                    .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        spendAILauncherContent
-                    }
-                }
+                
+#endif
             }
             .sheet(isPresented: $isPresentingAdd) {
                 AddExpenseView()
             }
+#if DEBUG
             .sheet(isPresented: $isPresentingAskSpendSmart) {
                 AskSpendSmartView(screenContext: .activity)
+            }
+#endif
+            .sheet(isPresented: $isPresentingActivityDefaultPicker) {
+                ActivityDefaultAccountView()
             }
             .sheet(isPresented: $isPresentingRegisterImportFlow) {
                 RegisterImportFlowView(
@@ -582,9 +663,19 @@ struct ExpenseListView: View {
     /// calculation downstream of them are completely unchanged.
     private var accountPickerSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Text("Account")
-                .font(Theme.captionFont)
-                .foregroundStyle(Theme.textSecondary)
+            HStack(spacing: Theme.Spacing.xs) {
+                Text("Account")
+                    .font(Theme.captionFont)
+                    .foregroundStyle(Theme.textSecondary)
+                Button {
+                    isPresentingActivityDefaultPicker = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
             Menu {
                 ForEach(pickerSources) { source in
                     Button {
@@ -615,6 +706,35 @@ struct ExpenseListView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, Theme.Spacing.lg)
+    }
+
+    /// ACTIVITY CALCULATE ENTRIES — every entry currently listed (the day groups the screen shows).
+    private var calculatableEntries: [FinanceTransaction] { dailyGroups.flatMap(\.transactions) }
+
+    @ViewBuilder
+    private var calculateControlRow: some View {
+        if isCalculatingEntries {
+            CalculateControlsRow(
+                counts: calculateSession.counts(visibleEntries: calculatableEntries, allEntries: transactions),
+                scopeNote: "Totals cover only the entries you select here, not all account history.",
+                onDone: { isCalculatingEntries = false; isPresentingCalculateResults = false; calculateSession = RegisterCalculateSession() },
+                onSelectAllShown: { calculateSession.select(calculatableEntries) },
+                onClearAll: { calculateSession.clearAll() }
+            )
+        } else {
+            HStack {
+                Button("Calculate Entries") {
+                    calculateSession = RegisterCalculateSession()
+                    isCalculatingEntries = true
+                    isSelectingTransactions = false
+                    selectedTransactionIDs = []
+                }
+                .font(Theme.bodyFont)
+                .foregroundStyle(Theme.accent)
+                Spacer()
+            }
+            .padding(.horizontal, Theme.Spacing.lg)
+        }
     }
 
     /// ACTIVITY REGISTER IMPORT (Part 2) — Select/Cancel, connected accounts only.
@@ -706,7 +826,14 @@ struct ExpenseListView: View {
             CardBackground {
                 VStack(spacing: Theme.Spacing.md) {
                     ForEach(Array(group.transactions.enumerated()), id: \.element.id) { index, transaction in
-                        transactionRow(for: transaction)
+                        HStack(spacing: 0) {
+                            if isCalculatingEntries {
+                                CalculateEntryCheckbox(isSelected: calculateSession.isSelected(transaction)) {
+                                    calculateSession.toggle(transaction)
+                                }
+                            }
+                            transactionRow(for: transaction)
+                        }
                         if index < group.transactions.count - 1 {
                             Divider().overlay(Theme.cardStroke)
                         }
@@ -879,4 +1006,73 @@ struct SharedActivityTransactionRow: View {
         .environment(PrivacyModeManager())
         .environment(PlaidConnectionManager())
         .environment(AccountRelatedOptionsViewModel())
+}
+
+/// Values the Activity screen needs many times in ONE redraw, computed once per redraw instead of once per use.
+///
+/// `filteredTransactions` alone was read about ten times per redraw, and each read re-derived the selected source
+/// (which scans the whole history for the account tabs) and then filtered the whole history again. `reset()` is
+/// called at the very start of `ExpenseListView.body`, so a value is only ever reused within the redraw that computed
+/// it — never across redraws and never across data changes. Nothing here is observed. Main thread only, like `body`.
+@MainActor
+fileprivate final class ActivityPassCache {
+    private var ownedTabsValue: [ActivityTab]?
+    private var effectiveSourceValue: ActivitySource?
+    private var selectedIntervalValue: DateInterval?
+    private var filteredValue: [FinanceTransaction]?
+    private var dailyGroupsValue: [(day: Date, transactions: [FinanceTransaction], total: Decimal)]?
+    private var alreadyImportedValue: Set<UUID>?
+
+    func reset() {
+        ownedTabsValue = nil
+        effectiveSourceValue = nil
+        selectedIntervalValue = nil
+        filteredValue = nil
+        dailyGroupsValue = nil
+        alreadyImportedValue = nil
+    }
+
+    func ownedTabs(_ compute: () -> [ActivityTab]) -> [ActivityTab] {
+        if let value = ownedTabsValue { return value }
+        let value = compute()
+        ownedTabsValue = value
+        return value
+    }
+
+    func effectiveSource(_ compute: () -> ActivitySource) -> ActivitySource {
+        if let value = effectiveSourceValue { return value }
+        let value = compute()
+        effectiveSourceValue = value
+        return value
+    }
+
+    func selectedInterval(_ compute: () -> DateInterval) -> DateInterval {
+        if let value = selectedIntervalValue { return value }
+        let value = compute()
+        selectedIntervalValue = value
+        return value
+    }
+
+    func filteredTransactions(_ compute: () -> [FinanceTransaction]) -> [FinanceTransaction] {
+        if let value = filteredValue { return value }
+        let value = compute()
+        filteredValue = value
+        return value
+    }
+
+    func dailyGroups(
+        _ compute: () -> [(day: Date, transactions: [FinanceTransaction], total: Decimal)]
+    ) -> [(day: Date, transactions: [FinanceTransaction], total: Decimal)] {
+        if let value = dailyGroupsValue { return value }
+        let value = compute()
+        dailyGroupsValue = value
+        return value
+    }
+
+    func alreadyImportedSourceIds(_ compute: () -> Set<UUID>) -> Set<UUID> {
+        if let value = alreadyImportedValue { return value }
+        let value = compute()
+        alreadyImportedValue = value
+        return value
+    }
 }

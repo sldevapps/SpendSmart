@@ -207,7 +207,8 @@ enum FavoriteDestinationID: String, CaseIterable, Codable, Identifiable, Equatab
         // safely handled — see `canonicalDisplayDestination` and
         // `FavoritesSettings.migrateAddToSavingsToMonthlyPlanIfNeeded()` — never silently dropped.
         case .addToSavings: return false
-        case .monthlyPlan, .connectedAccounts, .backup, .insights,
+        case .insights: return SpendAIFeature.isEnabled
+        case .monthlyPlan, .connectedAccounts, .backup,
              .profile, .account, .tools, .checkingRegister:
             return true
         }

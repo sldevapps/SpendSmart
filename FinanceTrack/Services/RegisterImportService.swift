@@ -150,12 +150,17 @@ enum RegisterImportService {
                 note = source.displayName
             }
 
+            // REGISTER TOGGLE PHASE — a register row created here starts with both toggles OFF,
+            // same as any other new register entry (`AddExpenseView`'s own default), never the
+            // model's own `true` default — Scott turns a specific imported row on deliberately.
             let entry = FinanceTransaction(
                 amount: source.amount,
                 date: source.date,
                 type: resolvedType.transactionType,
                 source: .manual,
                 note: note,
+                countsTowardWeeklyBudget: false,
+                countsTowardMonthlySpending: false,
                 account: destinationAccount,
                 category: source.category,
                 ownerUserID: destinationAccount.ownerUserID,

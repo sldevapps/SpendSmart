@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// SPENDAI CONVERSATION HISTORY — persists ONE Ask SpendSmart conversation across app launches for
@@ -56,3 +58,4 @@ struct AskSpendSmartConversationStore {
         defaults.removeObject(forKey: key(userId: userId))
     }
 }
+#endif

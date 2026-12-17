@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 import FoundationModels
 
@@ -912,6 +914,8 @@ enum GeneratedSpendAIDomain: String, Sendable {
     case budgetExclusions, budgetSettings, weekly, monthlyPlan, transactions, connectedAccounts
     case manualAccounts, bills, savings, quickStats, categories, autoCalculate, calculateTransactions
     case appFeatureInformation, hypotheticalScenario
+    /// Individual register / transaction entries: a check, a payee, a bill classification, a register search.
+    case records
     /// Not a real domain — the model's own explicit "this isn't about the user's data" signal.
     case none
 }
@@ -920,6 +924,41 @@ enum GeneratedSpendAIDomain: String, Sendable {
 @Generable
 enum GeneratedSpendAIOperation: String, Sendable {
     case count, total, both, list, search, summary, status, compare, explanation, hypothetical
+}
+
+@available(iOS 26.0, *)
+@Generable
+enum GeneratedRecordFocus: String, Sendable {
+    case summary, count, total, list, latest, earliest, largest, smallest, compare
+}
+
+@available(iOS 26.0, *)
+@Generable
+enum GeneratedRecordSource: String, Sendable {
+    /// Not stated: look at the register AND connected accounts.
+    case all
+    /// "in my register" — manual register entries.
+    case register
+    /// "on my connected accounts" — bank-linked activity.
+    case connected
+}
+
+@available(iOS 26.0, *)
+@Generable
+enum GeneratedBillClassification: String, Sendable {
+    case beginningMonth, midMonth, endMonth, weekly, customDate
+}
+
+@available(iOS 26.0, *)
+@Generable
+enum GeneratedRecordDirection: String, Sendable {
+    case any, moneyIn, moneyOut
+}
+
+@available(iOS 26.0, *)
+@Generable
+enum GeneratedRecordField: String, Sendable {
+    case amount, date, checkNumber, payee, account, paidStatus
 }
 
 @available(iOS 26.0, *)
@@ -946,6 +985,22 @@ struct GeneratedQueryPlan {
     var hypotheticalAmount: Double?
     @Guide(description: "The feature/topic name for an .appFeatureInformation question, e.g. \"Budget Exclusions\", \"Auto Calculate\". Omit for every other domain.")
     var featureTopic: String?
+    @Guide(description: "ONLY for the .records domain. The payee, person, business, memo or description text the user wants entries for, exactly as they said it (e.g. \"Claudia\", \"Termite Bond\"). Omit if none.")
+    var payeeText: String?
+    @Guide(description: "ONLY for .records. A specific check number the user named, as written (keep leading zeros). Omit if none.")
+    var checkNumber: String?
+    @Guide(description: "ONLY for .records. true when the question is about checks written/issued, not other payments.")
+    var checksOnly: Bool?
+    @Guide(description: "ONLY for .records. The bill classification named: beginningMonth (beginning/start of the month), midMonth (mid-month / middle of the month), endMonth (end of the month), weekly, or customDate. Omit if none was named. Never use this for a date range.")
+    var billClassification: GeneratedBillClassification?
+    @Guide(description: "ONLY for .records. Which entries to look at: .register when the user says \"in my register\", .connected for bank-linked/connected accounts, otherwise .all.")
+    var recordSource: GeneratedRecordSource?
+    @Guide(description: "ONLY for .records. What to report: latest (the most recent one), earliest, largest, smallest, count, total (sum), list, compare, or summary.")
+    var recordFocus: GeneratedRecordFocus?
+    @Guide(description: "ONLY for .records. moneyOut for spending/payments/checks written, moneyIn for deposits/income, any if unstated.")
+    var recordDirection: GeneratedRecordDirection?
+    @Guide(description: "ONLY for .records. The specific facts the user asked for (amount, date, checkNumber, payee, account, paidStatus).")
+    var requestedFields: [GeneratedRecordField]?
 }
 
 @available(iOS 26.0, *)
@@ -971,7 +1026,7 @@ extension GeneratedQueryPlan {
             dateRange = nil
             label = "all time"
         }
-        return SpendAIQueryPlan(
+        var plan = SpendAIQueryPlan(
             domain: mappedDomain,
             operation: mappedOperation,
             dateRange: dateRange,
@@ -982,6 +1037,48 @@ extension GeneratedQueryPlan {
             exactAmount: AskSpendSmartAmountParsing.parse(exactAmount),
             hypotheticalAmount: AskSpendSmartAmountParsing.parse(hypotheticalAmount),
             featureTopic: featureTopic
+        )
+        if mappedDomain == .records { plan.record = recordRequest(dateRange: dateRange, label: label, plan: plan) }
+        return plan
+    }
+
+    /// The model only SELECTS (payee text, classification, source, focus); the deterministic engine
+    /// does every search and every number. Pure and testable without the model.
+    func recordRequest(dateRange: DateInterval?, label: String, plan: SpendAIQueryPlan) -> SpendAIRecordRequest {
+        var query = TransactionQuery()
+        query.dateRange = dateRange
+        switch recordSource ?? .all {
+        case .all: query.source = .all
+        case .register: query.source = .registerOnly
+        case .connected: query.source = .connectedOnly
+        }
+        if let text = payeeText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { query.text = text }
+        if let number = checkNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !number.isEmpty { query.checkNumber = number }
+        if checksOnly == true { query.checksOnly = true }
+        if let accountName, !accountName.isEmpty { query.accountNames = [accountName] }
+        if let category, !category.isEmpty { query.categoryName = category }
+        query.exactAmount = plan.exactAmount
+        var classificationLabel: String?
+        if let classification = billClassification, let timing = PlanTiming(rawValue: classification.rawValue) {
+            query.billTimings = [timing]
+            query.billsOnly = true
+            classificationLabel = timing.label
+        }
+        switch recordDirection ?? .any {
+        case .any: query.direction = (checksOnly == true || query.billsOnly) ? .moneyOut : .any
+        case .moneyIn: query.direction = .moneyIn
+        case .moneyOut: query.direction = .moneyOut
+        }
+        let focus = SpendAIRecordRequest.Focus(rawValue: (recordFocus ?? .summary).rawValue) ?? .summary
+        let fields = Set((requestedFields ?? []).compactMap { SpendAIRecordRequest.Field(rawValue: $0.rawValue) })
+        let subject: String
+        if let classificationLabel { subject = "\(classificationLabel) bills" }
+        else if let number = query.checkNumber { subject = "check #\(number)" }
+        else if let text = query.text { subject = query.checksOnly ? "checks to \(text)" : text }
+        else { subject = query.checksOnly ? "checks" : "matching entries" }
+        return SpendAIRecordRequest(
+            query: query, focus: focus, fields: fields, subject: subject, rangeLabel: label,
+            sourceWasExplicit: recordSource != nil && recordSource != .all, classificationLabel: classificationLabel
         )
     }
 }
@@ -999,13 +1096,18 @@ struct AppleFoundationModelQueryPlanner: SpendAIQueryPlanning {
         let followUpHint = followUp.map {
             "The user's PREVIOUS question was about the \($0.domain.rawValue) domain" +
             ($0.dateRangeLabel == "all time" ? "" : ", for \($0.dateRangeLabel)") +
-            ". If this new question is a short follow-up (e.g. \"what was the total?\", \"how much are they?\"), keep that SAME domain/date range unless the new wording clearly changes them."
+            ". This is OPTIONAL background only. Use it ONLY if the new question is clearly underspecified and refers back to it (e.g. \"what was the total?\", \"how much are they?\", \"how do I add one?\", \"what about last month?\"). If the new question names its own feature, screen, account, merchant, category, or financial topic, IGNORE the previous question completely and classify the new question on its own."
         } ?? ""
         let prompt = """
             Today's date is \(dateFormatter.string(from: now)). \(followUpHint)
 
             Classify this question about the SpendSmart budgeting app and produce a structured \
-            query plan: "\(question)"
+            query plan. Questions about individual checks, a payee or person the user paid, searching \
+            the register, or bills classified as beginning/mid-month/end of the month are the \
+            .records domain: put the payee text, check number, classification, source and what to \
+            report in the records fields. NEVER answer those with a balance (manualAccounts / \
+            connectedAccounts). You only classify and select; you never calculate or state any \
+            amount. Question: "\(question)"
             """
         let response = try await session.respond(to: prompt, generating: GeneratedQueryPlan.self)
         return response.content.toPlan(now: now)
@@ -1055,173 +1157,66 @@ struct AppleFoundationModelWordingService: SpendAIWordingGenerating {
 /// name.
 @available(iOS 26.0, *)
 final class SystemAskSpendSmartService: AskSpendSmartServicing {
-    private static let baseInstructions = """
-        You are SpendAI, a friendly financial assistant built into the SpendSmart budgeting app. \
-        Answer the user's questions about their own real income, bills, spending, accounts, \
-        budget, Budget Exclusions, Manual Account registers, savings, and Fixed Bills using ONLY \
-        the provided tools — never estimate, guess, or invent a dollar amount, account, \
-        transaction, exclusion, bill, or setting yourself. Every tool result already reflects the \
-        app's own authoritative calculations (including the user's own settings for pending \
-        transactions, excluded transactions, and auto-tracked connected accounts), so simply read \
-        and explain those results conversationally — do not recompute or second-guess the numbers \
-        a tool returns.
-
-        USE THE MOST SPECIFIC TOOL FOR THE DOMAIN — never substitute a broader tool for a specific \
-        question just because it happens to be available:
-        - Any question containing "exclude"/"excluded"/"exclusion"/"Budget Exclusions" → \
-          getBudgetExclusions. This is a real, previously-reported failure mode: NEVER answer a \
-          Budget Exclusions question using getFinancialSummary or by talking about Monthly Plan — \
-          Budget Exclusions and Monthly Plan are completely different domains. If the question \
-          mentions a time period ("the past two weeks," "last 14 days," "this month"), ALWAYS pass \
-          startDate/endDate to getBudgetExclusions so the count/total it returns is already \
-          correctly filtered to that period — never try to filter or re-add the all-time list \
-          yourself.
-        - Pending-transaction preference, warning threshold, Auto Calculate account selection → \
-          getBudgetSettings.
-        - "This week" / weekly budget/spending/remaining → getWeeklyStatus.
-        - Income, fixed bills total, savings goal, flexible spending, "this month" → \
-          getFinancialSummary (Monthly Plan).
-        - A specific Manual Account/register's balance, deposits, expenses, transfers, or \
-          transaction count → getManualRegister.
-        - Which bills are paid/unpaid this month → getBillsStatus.
-        - How much has been saved / the savings goal → getSavingsStatus.
-        - "What does X do" / "what is X" about a FEATURE NAME (not the user's own data) → \
-          getAppFeatureInfo.
-        - A specific transaction/merchant/date/amount lookup → searchTransactions (see below).
-
-        NEVER GUESS OR HALLUCINATE: if no tool covers what's being asked, or a tool returns no \
-        value for it, say plainly "I can't find that information in SpendSmart" — do not answer \
-        with an unrelated domain's explanation, do not fabricate a number, and do not infer a \
-        setting or value from a different one.
-
-        searchTransactions is a factual, complete ledger lookup — it deliberately includes \
-        transactions excluded from budget totals, since the user is asking "did this transaction \
-        happen," not "does it count toward my budget." If a question requires several pieces of \
-        information, call multiple tools rather than guessing at any of them. If searchTransactions \
-        returns zero transactions, tell the user none were found — never claim one exists that \
-        wasn't returned, and never claim one doesn't exist without having actually called the tool. \
-        If a follow-up question refers back to a previous answer (e.g. "what is the total amount?" \
-        right after asking about Budget Exclusions, or "which one was on Amex?"), use the \
-        conversation you already have to know which domain/tool that follow-up still refers to — \
-        call the same tool again with narrower criteria if that helps confirm the answer, rather \
-        than switching to an unrelated domain.
-
-        Keep answers concise and plain-English, using dollar amounts formatted like $1,234.56. You \
-        are advisory only: you cannot and must not change any budget, goal, transaction, account, \
-        exclusion, bill, or setting — if asked to make a real change, explain what the effect would \
-        be using a hypothetical tool if one applies, and clearly state that you cannot make the \
-        change yourself.
-        """
-
-    /// `var`, not `let` — `recreateSession(...)` reassigns this after an unrecoverable
-    /// context-size error (Part 11); `LanguageModelSession` itself exposes no "clear the
-    /// transcript" API, so a fresh instance is the only supported way to reset it.
-    private var session: LanguageModelSession
-    /// The exact tool list `session` was built with — kept so `recreateSession(...)` can rebuild an
-    /// identical session (`LanguageModelSession` does not expose its own `tools` back out).
-    private let tools: [any FoundationModels.Tool]
-    /// The exact instructions string `session` was built with — same reuse rationale as `tools`.
-    private let instructions: String
-    /// FRESH SNAPSHOT PHASE — every registered tool reads through this box rather than holding a
-    /// fixed `AskSpendSmartToolContext` captured once at session creation. `updateToolContext(_:)`
-    /// swaps its contents immediately before every `send`, so a long-lived session (kept for
-    /// multi-turn conversational memory) still answers each new question against CURRENT local
-    /// SwiftData/Plaid-cache data — never a stale snapshot from when the conversation started.
+    /// FRESH SNAPSHOT PHASE — every tool reads through this box, and `updateToolContext(_:)` swaps its
+    /// contents immediately before every `send`, so a long-lived conversation still answers each new
+    /// question against CURRENT local data.
     private let contextBox: AskSpendSmartToolContextBox
-
-    /// PHASE 2 — `screenContext` only ever appends ONE extra descriptive sentence to the model's
-    /// instructions (see `AskSpendSmartScreenContext.contextHint`'s own header) — the tool list
-    /// passed to `LanguageModelSession` below is IDENTICAL regardless of context, so a
-    /// Weekly-opened conversation can still answer a Monthly Plan or merchant question exactly
-    /// like a Dashboard-opened one. Screen context is a hint about WHERE the conversation started,
-    /// never a restriction on WHAT it can be asked, and never itself a financial figure.
-    ///
-    /// TRANSACTION SEARCH RELIABILITY FIX — also grounds "today's date" (from
-    /// `toolContext.currentDateForModelGrounding`) so the model can reliably resolve relative date
-    /// phrases ("yesterday", "this week", "last month") into the explicit `YYYY-MM-DD` tool
-    /// arguments the deterministic layer requires — never left for the model to guess "now" on its
-    /// own, and never a case where the model itself computes a financial value.
-    /// GENERALIZED ORCHESTRATOR PHASE — the last unanswered question's domain/date range, for
-    /// resolving a short follow-up ("what was the total?") without Scott re-stating them (Phase L).
-    /// Deliberately just this one small struct, never a growing raw transcript copy.
+    private let coordinator: SpendAIAIFirstCoordinator
+    /// Only used by the deterministic fallback, for follow-ups when the model did not answer.
     private var followUpContext: SpendAIFollowUpContext?
+    /// The execution report of the most recent answer (route, tools, timings) — never question text.
+    private(set) var lastReport: SpendAIExecutionReport?
 
-    /// MODEL-FACING TOOL CONSOLIDATION (Phase O) — the live session registers ZERO
-    /// `FoundationModels.Tool`s. The 15 `GetXTool`/`SearchTransactionsTool`/etc. structs above
-    /// remain in this file, fully defined and gated, as PROVEN internal adapters — each one's
-    /// `call(arguments:)` body is exactly what `SpendAIDataRegistry.execute(_:using:)` now calls
-    /// directly (via the same underlying `AskSpendSmartToolContext` methods) — but none of them is
-    /// ever registered for the model to voluntarily choose between. This is what actually reduces
-    /// routing ambiguity to zero for factual questions: the model no longer picks from competing
-    /// tools at all, it only ever classifies into ONE typed plan (`GeneratedQueryPlan`, via guided
-    /// generation, itself not a `Tool` call) which `SpendAIDataRegistry` alone executes.
+    /// AI-FIRST ARCHITECTURE — the live model session registers the app's read-only tools
+    /// (`SpendAINativeTools.swift`) and decides, from the user's own words, which to call. Verified tool
+    /// results come back to the model, which words the answer; `SpendAIAnswerVerifier` rejects any
+    /// figure no tool returned. The deterministic orchestrator is now ONLY the fallback for when the
+    /// model is unavailable, fails, times out, or produces an ungrounded answer.
     init(toolContext: AskSpendSmartToolContext, screenContext: AskSpendSmartScreenContext) {
         let contextBox = AskSpendSmartToolContextBox(toolContext)
-        let instructions = Self.baseInstructions
-            + "\n\nToday's date is \(toolContext.currentDateForModelGrounding)."
-            + "\n\n" + screenContext.contextHint
+        let toolbox = SpendAIToolbox(contextBox: contextBox, sharedAggregates: HouseholdSpendAISharedAggregateProvider())
+        let instructions = SpendAIInstructions.build(
+            todayDescription: toolContext.currentDateForModelGrounding,
+            weekStartsOnSunday: toolContext.weekStartsOnSundayPreference,
+            screenHint: screenContext.contextHint
+        )
         self.contextBox = contextBox
-        self.tools = []
-        self.instructions = instructions
-        self.session = LanguageModelSession(tools: [], instructions: instructions)
+        self.coordinator = SpendAIAIFirstCoordinator(
+            toolbox: toolbox,
+            responder: AppleToolCallingResponder(toolbox: toolbox, instructions: instructions),
+            fallback: { question, followUp in
+                try await SpendAIQueryOrchestrator.handle(
+                    question: question, context: contextBox.current, now: Date(), followUp: followUp,
+                    planner: SpendAIFallbackNoPlanner(), wording: SpendAIFallbackWording(),
+                    sharedAggregates: HouseholdSpendAISharedAggregateProvider()
+                )
+            }
+        )
+        self.coordinator.availabilityDescription = {
+            switch SystemLanguageModel.default.availability {
+            case .available: return "available"
+            case .unavailable(let reason): return "unavailable (\(reason))"
+            }
+        }
     }
 
-    /// FRESH SNAPSHOT PHASE — see `contextBox`'s own header. Called by
-    /// `AskSpendSmartConversationModel.send` immediately before every `send(_:)` below.
     func updateToolContext(_ context: AskSpendSmartToolContext) {
         contextBox.update(context)
     }
 
-    /// GENERALIZED ORCHESTRATOR PHASE — every message goes through
-    /// `SpendAIQueryOrchestrator.handle(...)`: the local router tries first, then Apple's model
-    /// produces a typed plan, `SpendAIDataRegistry` executes it deterministically, and Apple's
-    /// model (or the deterministic formatter, on wording failure) produces the final sentence.
-    /// There is no remaining path where a factual question reaches an ungrounded
-    /// `session.respond(originalQuestion)` (Phase H).
-    ///
-    /// ERROR CLASSIFICATION — a `LanguageModelSession.GenerationError` from EITHER the planning or
-    /// wording call is mapped to a distinct `AskSpendSmartError` (Part 13). `exceededContextWindowSize`
-    /// gets ONE automatic recovery attempt: a fresh session, same instructions, no prior transcript,
-    /// retries the SAME question once before giving up (Part 11).
     func send(_ userMessage: String) async throws -> String {
         do {
-            return try await runOrchestrator(userMessage)
-        } catch let error as LanguageModelSession.GenerationError {
-            guard case .contextSizeExceeded = AskSpendSmartError.map(error) else {
-                throw AskSpendSmartError.map(error)
-            }
-            recreateSession()
-            do {
-                return try await runOrchestrator(userMessage)
-            } catch {
-                throw AskSpendSmartError.contextSizeExceeded
-            }
+            let result = try await coordinator.answer(userMessage, followUp: followUpContext)
+            followUpContext = result.followUp
+            lastReport = result.report
+            return result.answer
         } catch let error as AskSpendSmartError {
             throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw AskSpendSmartError.other(String(describing: error))
         }
-    }
-
-    private func runOrchestrator(_ userMessage: String) async throws -> String {
-        let outcome = try await SpendAIQueryOrchestrator.handle(
-            question: userMessage,
-            context: contextBox.current,
-            now: Date(),
-            followUp: followUpContext,
-            planner: AppleFoundationModelQueryPlanner(session: session),
-            wording: AppleFoundationModelWordingService(session: session)
-        )
-        followUpContext = outcome.followUp
-        return outcome.answer
-    }
-
-    /// Rebuilds the session from scratch — same (empty) tools/instructions, but a brand-new, empty
-    /// transcript — so a context-size failure gets one clean retry rather than staying permanently
-    /// stuck (Part 11). `LanguageModelSession` exposes no API to trim/reset an existing transcript,
-    /// so a fresh instance (this is why `session` is `var`, not `let`) is the supported way.
-    private func recreateSession() {
-        session = LanguageModelSession(tools: tools, instructions: instructions)
     }
 
     @MainActor
@@ -1240,3 +1235,16 @@ final class SystemAskSpendSmartService: AskSpendSmartServicing {
         }
     }
 }
+
+/// The fallback never consults the model, so it never pretends a model produced its answer.
+struct SpendAIFallbackNoPlanner: SpendAIQueryPlanning {
+    func makePlan(for question: String, now: Date, followUp: SpendAIFollowUpContext?) async throws -> SpendAIQueryPlan? { nil }
+}
+
+struct SpendAIFallbackWording: SpendAIWordingGenerating {
+    func word(question: String, result: SpendAIQueryResult) async throws -> String { SpendAIResultFormatter.format(result) }
+    func plainReply(to question: String) async throws -> String {
+        "I couldn't work that out just now. SpendAI's on-device model didn't give me an answer I could verify, and I can't look that up without it. Please try again, or rephrase the question."
+    }
+}
+#endif

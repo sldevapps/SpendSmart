@@ -44,13 +44,24 @@ final class SpendingFixesTests: XCTestCase {
 
     // MARK: 2. Register entries never count
 
-    func testRegisterEntryNeverCountsOrAppearsInTheExcludeList() {
+    /// REGISTER TOGGLE PHASE (superseded) — a register entry no longer structurally excludes
+    /// itself from spending unconditionally; it counts or not per its own toggle (default OFF for
+    /// a newly-created entry, but this fixture explicitly sets the toggle ON, matching a user who
+    /// deliberately opted a specific transaction in). Exclude Transactions eligibility is the one
+    /// part of the ORIGINAL claim that is still true: a register entry never appears there,
+    /// regardless of its own toggle — that's a completely separate mechanism from spending counting.
+    func testRegisterEntryCountsPerItsOwnToggleAndNeverAppearsInTheExcludeList() {
         let register = Account(name: "Wells Fargo Checking", type: .checking)
-        let entry = FinanceTransaction(amount: 3875.10, date: inWeek, type: .expense, source: .manual, account: register)
-        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([entry], in: week), 0)
-        XCTAssertEqual(BudgetCalculator.monthlyActualSpending([entry], in: week), 0)
-        XCTAssertFalse(BudgetCalculator.isCounted(entry, includePending: true, context: .weekly))
-        XCTAssertFalse(ExcludeTransactionsView.isSelectable(entry, autoTrackedAccountIds: ["amex"], excludedIDs: []))
+        let toggledOn = FinanceTransaction(amount: 3875.10, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: register)
+        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([toggledOn], in: week), 3875.10)
+        XCTAssertEqual(BudgetCalculator.monthlyActualSpending([toggledOn], in: week), 3875.10)
+        XCTAssertTrue(BudgetCalculator.isCounted(toggledOn, includePending: true, context: .weekly))
+        XCTAssertFalse(ExcludeTransactionsView.isSelectable(toggledOn, autoTrackedAccountIds: ["amex"], excludedIDs: []), "a register entry must never appear in Exclude Transactions, regardless of its own counting toggle")
+
+        let toggledOff = FinanceTransaction(amount: 40, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: false, countsTowardMonthlySpending: false, account: register)
+        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([toggledOff], in: week), 0)
+        XCTAssertFalse(BudgetCalculator.isCounted(toggledOff, includePending: true, context: .weekly))
+        XCTAssertFalse(ExcludeTransactionsView.isSelectable(toggledOff, autoTrackedAccountIds: ["amex"], excludedIDs: []))
     }
 
     func testDashboardExpenseWithNoRegisterStillCountsAndAppears() {

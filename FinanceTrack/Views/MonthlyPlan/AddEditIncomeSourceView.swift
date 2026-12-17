@@ -23,6 +23,9 @@ struct AddEditIncomeSourceView: View {
     @Environment(\.dismiss) private var dismiss
 
     private let editingSource: IncomeSource?
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account a NEWLY created income source
+    /// belongs to. Never used to reassign an already-existing `editingSource`'s account.
+    private let account: Account?
 
     @State private var name: String
     @State private var amount: Decimal?
@@ -50,8 +53,9 @@ struct AddEditIncomeSourceView: View {
     @State private var autosaveStatus: AutosaveStatus = .idle
     @State private var isPresentingDiscardConfirmation = false
 
-    init(incomeSource: IncomeSource? = nil) {
+    init(incomeSource: IncomeSource? = nil, account: Account? = nil) {
         self.editingSource = incomeSource
+        self.account = account
         _name = State(initialValue: incomeSource?.name ?? "")
         _amount = State(initialValue: incomeSource?.amount)
         _frequency = State(initialValue: incomeSource?.frequency ?? .monthly)
@@ -507,7 +511,8 @@ struct AddEditIncomeSourceView: View {
             twiceMonthlySecondDayNumber: resolvedSecondDay,
             twiceMonthlySecondDayIsLastDay: twiceMonthlySecondIsLastDay,
             note: note,
-            modelContext: modelContext
+            modelContext: modelContext,
+            account: account
         )
         if editingSource == nil { createdSource = record }
         autosaveStatus = .saved

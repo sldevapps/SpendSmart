@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// PHASE J — a deterministic, app-generated sentence for EVERY `SpendAIQueryResult` case, used
@@ -41,6 +43,10 @@ enum SpendAIResultFormatter {
             return message
         case .unsupported(let message):
             return message
+        case .records(let answer):
+            return formatRecords(answer)
+        case .savingsHistory(let history):
+            return formatSavingsHistory(history)
         }
     }
 
@@ -97,6 +103,11 @@ enum SpendAIResultFormatter {
         let count = search.totalMatchCount
         let noun = "transaction\(count == 1 ? "" : "s")"
 
+        // "Which one was largest / smallest?" — chosen over EVERY match, not the capped detail rows.
+        if operation == .largest || operation == .smallest {
+            return formatExtreme(search, largest: operation == .largest, range: range)
+        }
+
         let wantsTotal = [.total, .both, .all, .summary, .compare].contains(operation)
         let wantsRows = [.list, .all, .search, .explanation].contains(operation)
 
@@ -130,6 +141,23 @@ enum SpendAIResultFormatter {
             lines.append(totalsSentence(search))
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func formatExtreme(_ search: AskSpendSmartToolContext.TransactionSearchResult, largest: Bool, range: String) -> String {
+        func describe(_ row: AskSpendSmartToolContext.TransactionResult) -> String {
+            "\(row.description) — \(money(row.amount)) on \(shortDate(row.date))\(row.isPending ? " (pending)" : "")"
+        }
+        let purchase = largest ? search.largestSpent : search.smallestSpent
+        var sentence: String
+        if let purchase {
+            sentence = "Your \(largest ? "largest" : "smallest") purchase \(range) was \(describe(purchase))."
+        } else {
+            sentence = "I found no purchases \(range)."
+        }
+        if largest, let deposit = search.largestDeposit {
+            sentence += " The largest deposit was \(describe(deposit))."
+        }
+        return sentence
     }
 
     private static func totalsSentence(_ search: AskSpendSmartToolContext.TransactionSearchResult) -> String {
@@ -191,7 +219,14 @@ enum SpendAIResultFormatter {
     // MARK: - Savings
 
     private static func formatSavingsStatus(_ savings: AskSpendSmartToolContext.SavingsStatusResult) -> String {
-        "You've saved \(money(savings.savedThisMonthManualEntries)) this month manually, plus \(money(savings.savedViaTransferThisMonth)) via transfer, toward a \(money(savings.monthlySavingsGoal)) goal."
+        guard !savings.savedThisMonthCombined.isEmpty else {
+            return "You've saved \(money(savings.savedThisMonthManualEntries)) this month manually, plus \(money(savings.savedViaTransferThisMonth)) via transfer, toward a \(money(savings.monthlySavingsGoal)) goal."
+        }
+        let goal = Decimal(string: savings.monthlySavingsGoal, locale: Locale(identifier: "en_US_POSIX")) ?? 0
+        var sentence = "You've saved \(money(savings.savedThisMonthCombined)) this month — \(money(savings.savedThisMonthManualEntries)) added by hand and \(money(savings.savedViaTransferThisMonth)) from transfers into savings (net of transfers back out)."
+        if goal > 0 { sentence += " Your monthly savings goal is \(money(savings.monthlySavingsGoal))." }
+        sentence += " Your total savings to date is \(money(savings.totalSavingsToDate))."
+        return sentence
     }
 
     // MARK: - Categories
@@ -201,8 +236,14 @@ enum SpendAIResultFormatter {
             return "I found no category spending for \(dateRangeLabel)."
         }
         let rangePhrase = dateRangeLabel == "all time" ? "" : " for \(dateRangeLabel)"
+        if totals.count == 1, let only = totals.first {
+            let when = dateRangeLabel == "all time" ? "across all time" : "for \(dateRangeLabel)"
+            return "You spent \(money(only.total)) on \(only.categoryName) \(when)."
+        }
         let lines = totals.prefix(5).map { "\($0.categoryName): \(money($0.total))" }.joined(separator: "; ")
-        return "Category spending\(rangePhrase): \(lines)."
+        let top = totals.max { (Decimal(string: $0.total, locale: Locale(identifier: "en_US_POSIX")) ?? 0) < (Decimal(string: $1.total, locale: Locale(identifier: "en_US_POSIX")) ?? 0) }
+        let lead = top.map { "You spent the most on \($0.categoryName) (\(money($0.total))). " } ?? ""
+        return "\(lead)Category spending\(rangePhrase): \(lines)."
     }
 
     // MARK: - Period comparison
@@ -227,3 +268,4 @@ enum SpendAIResultFormatter {
         return CurrencyFormat.string(from: decimal)
     }
 }
+#endif

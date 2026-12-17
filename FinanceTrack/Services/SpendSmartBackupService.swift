@@ -298,6 +298,12 @@ enum SpendSmartBackupService {
         let plannedWeeklySpendingOverride: DecimalValue?
         let createdAt: Date
         let updatedAt: Date
+        /// PER-ACCOUNT MONTHLY PLAN PHASE (additive, optional) — which Manual Account this plan
+        /// belongs to. A backup written before this phase has no such key; synthesized `Decodable`
+        /// treats a missing key as `nil` for an `Optional` property automatically, so an old backup
+        /// still restores cleanly (the row is simply unassigned until the app's own one-time
+        /// migration sweep backfills it, same as a pre-this-phase local row).
+        let accountId: UUID?
     }
 
     struct IncomeSourceDTO: Codable, Equatable {
@@ -312,6 +318,9 @@ enum SpendSmartBackupService {
         let note: String
         let createdAt: Date
         let updatedAt: Date
+        /// PER-ACCOUNT MONTHLY PLAN PHASE (additive, optional) — see `MonthlyPlanSettingsDTO.accountId`'s
+        /// own header for the old-backup-safety guarantee.
+        let accountId: UUID?
     }
 
     struct RecurringExpenseDTO: Codable, Equatable {
@@ -329,6 +338,11 @@ enum SpendSmartBackupService {
         let note: String
         let createdAt: Date
         let updatedAt: Date
+        /// PER-ACCOUNT MONTHLY PLAN PHASE (additive, optional) — which Manual Account's Monthly
+        /// Plan owns this bill. Deliberately separate from `paymentAccountId` (see
+        /// `RecurringExpense.planAccount`'s own header for why the two are different concepts).
+        /// See `MonthlyPlanSettingsDTO.accountId`'s own header for the old-backup-safety guarantee.
+        let planAccountId: UUID?
     }
 
     /// The full backup file's root structure.
@@ -598,7 +612,8 @@ enum SpendSmartBackupService {
                 isActive: dto.isActive,
                 note: dto.note,
                 createdAt: dto.createdAt,
-                updatedAt: dto.updatedAt
+                updatedAt: dto.updatedAt,
+                planAccount: dto.planAccountId.flatMap { accountsById[$0] }
             )
             context.insert(expense)
         }
@@ -618,7 +633,8 @@ enum SpendSmartBackupService {
                 isActive: dto.isActive,
                 note: dto.note,
                 createdAt: dto.createdAt,
-                updatedAt: dto.updatedAt
+                updatedAt: dto.updatedAt,
+                account: dto.accountId.flatMap { accountsById[$0] }
             )
             context.insert(source)
         }
@@ -649,7 +665,8 @@ enum SpendSmartBackupService {
                 autoUpdateWeeklyBudgetFromPlan: dto.autoUpdateWeeklyBudgetFromPlan,
                 plannedWeeklySpendingOverride: dto.plannedWeeklySpendingOverride?.value,
                 createdAt: dto.createdAt,
-                updatedAt: dto.updatedAt
+                updatedAt: dto.updatedAt,
+                account: dto.accountId.flatMap { accountsById[$0] }
             )
             context.insert(settings)
         }
@@ -913,7 +930,8 @@ private extension SpendSmartBackupService.MonthlyPlanSettingsDTO {
             autoUpdateWeeklyBudgetFromPlan: settings.autoUpdateWeeklyBudgetFromPlan,
             plannedWeeklySpendingOverride: settings.plannedWeeklySpendingOverride.map(SpendSmartBackupService.DecimalValue.init),
             createdAt: settings.createdAt,
-            updatedAt: settings.updatedAt
+            updatedAt: settings.updatedAt,
+            accountId: settings.account?.id
         )
     }
 }
@@ -931,7 +949,8 @@ private extension SpendSmartBackupService.IncomeSourceDTO {
             isActive: source.isActive,
             note: source.note,
             createdAt: source.createdAt,
-            updatedAt: source.updatedAt
+            updatedAt: source.updatedAt,
+            accountId: source.account?.id
         )
     }
 }
@@ -952,7 +971,8 @@ private extension SpendSmartBackupService.RecurringExpenseDTO {
             isActive: expense.isActive,
             note: expense.note,
             createdAt: expense.createdAt,
-            updatedAt: expense.updatedAt
+            updatedAt: expense.updatedAt,
+            planAccountId: expense.planAccount?.id
         )
     }
 }

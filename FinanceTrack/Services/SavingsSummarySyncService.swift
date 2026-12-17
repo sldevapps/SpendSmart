@@ -40,12 +40,21 @@ extension SavingsSummarySyncService {
         connections: [PlaidConnection],
         backend: HouseholdSharingService = SupabaseHouseholdSharingService()
     ) async {
+        // Savings entries are few and the lifetime total needs all of them. Transactions are not: the
+        // calculator counts only those dated inside the current month (half-open: start inclusive, end
+        // exclusive), so only those are fetched — the result is identical, but the cost no longer grows
+        // with the whole history. This used to fetch every transaction ever imported, twice per launch.
+        let month = DateRangeHelper.currentMonthRange()
+        let monthStart = month.start
+        let monthEnd = month.end
         let entries = (try? context.fetch(FetchDescriptor<SavingsEntry>())) ?? []
-        let transactions = (try? context.fetch(FetchDescriptor<FinanceTransaction>())) ?? []
+        let transactions = (try? context.fetch(FetchDescriptor<FinanceTransaction>(
+            predicate: #Predicate { $0.date >= monthStart && $0.date < monthEnd }
+        ))) ?? []
         let combined = SavedViaTransferCalculator.totalSavedThisMonth(
             entries: entries,
             transactions: transactions,
-            in: DateRangeHelper.currentMonthRange(),
+            in: month,
             savingsPlaidAccountIds: ConnectedAccountOptionPresenter.savingsAccountIds(for: connections)
         )
         _ = try? await backend.upsertSavingsSummary(

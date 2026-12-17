@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// PHASE F — the ONE authoritative execution path for a validated `SpendAIQueryPlan`. Every
@@ -34,8 +36,23 @@ enum SpendAIDataRegistry {
         case .weekly:
             return .weeklyStatus(context.weeklyStatus())
 
-        case .monthlyPlan, .quickStats:
+        // PER-ACCOUNT MONTHLY PLAN PHASE — Quick Stats stays exactly as it was (global/unscoped —
+        // see this phase's own report on why aggregating it across multiple account-scoped plans
+        // is a flagged, unresolved product question, not silently decided here). A genuine Monthly
+        // Plan question resolves the SPECIFIC account it names; with no name and more than one
+        // Manual Account, it asks rather than guesses — never an invented default.
+        case .quickStats:
             return .monthlyPlanStatus(context.financialSummary())
+
+        case .monthlyPlan:
+            switch context.resolvePlanAccount(nameFilter: plan.accountFilter) {
+            case .resolved(let account):
+                return .monthlyPlanStatus(context.financialSummary(forResolvedAccount: account))
+            case .noAccountsYet:
+                return .monthlyPlanStatus(context.financialSummary())
+            case .ambiguous(let accountNames):
+                return .unsupported("You have more than one account with a Monthly Plan — which one do you mean: \(accountNames.joined(separator: ", "))?")
+            }
 
         case .transactions:
             let (startDate, endDate) = searchBounds(for: plan.dateRange)
@@ -47,39 +64,86 @@ enum SpendAIDataRegistry {
                 merchant: plan.merchantFilter,
                 category: plan.categoryFilter,
                 pendingFilter: contextPendingFilter(plan.pendingFilter),
+                direction: plan.direction,
                 resultLimit: plan.resultLimit,
                 connectedAccountsOnly: true
             )
             return .transactionList(result, operation: plan.operation, dateRangeLabel: plan.dateRangeLabel)
 
         case .connectedAccounts:
-            return .accountBalances(filteredAccounts(context.accountBalances(), isManual: false, nameFilter: plan.accountFilter))
+            return .accountBalances(balances(context.accountBalances(), preferManual: false, nameFilter: plan.accountFilter))
 
         case .manualAccounts:
             if plan.operation == .status || plan.operation == .summary {
                 return .manualRegisters(context.manualRegisterStatus(accountNameFilter: plan.accountFilter))
             }
-            return .accountBalances(filteredAccounts(context.accountBalances(), isManual: true, nameFilter: plan.accountFilter))
+            return .accountBalances(balances(context.accountBalances(), preferManual: true, nameFilter: plan.accountFilter))
 
         case .bills:
-            return .billsStatus(context.billsStatus())
+            switch context.resolvePlanAccount(nameFilter: plan.accountFilter) {
+            case .resolved(let account):
+                return .billsStatus(context.billsStatus(forResolvedAccount: account))
+            case .noAccountsYet:
+                return .billsStatus(context.billsStatus())
+            case .ambiguous(let accountNames):
+                return .unsupported("You have more than one account with bills — which one do you mean: \(accountNames.joined(separator: ", "))?")
+            }
 
         case .savings:
+            // A period other than this exact month is answered from the same canonical Saved
+            // calculators, month by month. No period named (or exactly this month) = the status card.
+            if let range = plan.dateRange, range != DateRangeHelper.monthRangeContaining(context.referenceDate) {
+                return .savingsHistory(context.savingsHistory(in: range, rangeLabel: plan.dateRangeLabel))
+            }
             return .savingsStatus(context.savingsStatus())
 
         case .categories:
             let (start, end) = plan.dateRange.map { ($0.start, $0.end) } ?? (.distantPast, .distantFuture)
-            return .categoryTotals(context.categorySpending(startDate: start, endDate: end), dateRangeLabel: plan.dateRangeLabel)
+            let totals = context.categorySpending(startDate: start, endDate: end)
+            // A named category ("how much did I spend on groceries?") answers for THAT category only —
+            // the filter used to be ignored, which returned every category's total.
+            guard let filter = plan.categoryFilter?.trimmingCharacters(in: .whitespaces), !filter.isEmpty else {
+                return .categoryTotals(totals, dateRangeLabel: plan.dateRangeLabel)
+            }
+            let variants = Self.nameVariants(filter)
+            let named = totals.filter { total in variants.contains { total.categoryName.localizedCaseInsensitiveContains($0) } }
+            if !named.isEmpty { return .categoryTotals(named, dateRangeLabel: plan.dateRangeLabel) }
+            // Not a category — it may be a merchant ("spent on Amazon"); answer from the transactions.
+            let (startDate, endDate) = searchBounds(for: plan.dateRange)
+            let byMerchant = context.searchTransactions(
+                startDate: startDate, endDate: endDate, exactAmount: nil, accountName: nil, merchant: filter, category: nil,
+                pendingFilter: .all, direction: .spendingOnly, resultLimit: plan.resultLimit, connectedAccountsOnly: true
+            )
+            if byMerchant.totalMatchCount > 0 {
+                return .transactionList(byMerchant, operation: .both, dateRangeLabel: plan.dateRangeLabel)
+            }
+            return .noMatches("I couldn't find a category or merchant called \"\(filter)\" in your spending.")
 
         case .calculateTransactions:
             return .calculateTransactionsExplanation(Self.calculateTransactionsExplanation)
 
+        // SPENDAI APP KNOWLEDGE PHASE — the ONE place `SpendAIAppKnowledgeCatalog.lookup` is ever
+        // called to actually resolve an answer (the router calls it too, but only to decide WHETHER
+        // to route here at all — it never pre-resolves an id, so router and registry can never
+        // disagree about what a topic means). `plan.featureTopic` here is a raw natural-language
+        // phrase whether it came from the local router or from Apple's on-device planner.
         case .appFeatureInformation:
-            let info = context.appFeatureInfo(topic: plan.featureTopic ?? "")
-            guard info.found, let name = info.featureName, let description = info.description else {
-                return .unsupported("That information is not available to SpendAI yet.")
+            let topic = plan.featureTopic ?? ""
+            if topic == SpendAIAppKnowledgeCatalog.ambiguousThisSentinel {
+                return .unsupported("Which feature or screen would you like me to explain?")
             }
-            return .featureExplanation(name: name, description: description)
+            switch SpendAIAppKnowledgeCatalog.lookup(topic, includeDebugOnly: Self.isDebugBuild) {
+            case .notFound:
+                return .unsupported("I can't find that feature in SpendSmart's app guide. Try asking about a specific screen or setting, like Categories or Monthly Plan.")
+            case .ambiguous(let candidates):
+                return .unsupported("Do you mean \(candidates.map(\.displayName).joined(separator: ", "))?")
+            case .found(let entry):
+                return .featureExplanation(name: entry.displayName, description: description(for: entry, intent: plan.appKnowledgeIntent))
+            }
+
+        case .records:
+            guard let request = plan.record else { return .unsupported("I can't quite tell what to look up for that yet — could you rephrase it?") }
+            return .records(context.recordAnswer(for: request))
 
         case .hypotheticalScenario:
             // HONEST SCOPE NOTE: this phase wires up the required "change my monthly savings
@@ -112,6 +176,32 @@ enum SpendAIDataRegistry {
         }
     }
 
+    /// "groceries" must also find a category named "Grocery" and vice versa — plain plural handling,
+    /// nothing fuzzier.
+    static func nameVariants(_ raw: String) -> [String] {
+        let lowered = raw.lowercased()
+        var variants = [lowered]
+        if lowered.hasSuffix("ies"), lowered.count > 3 { variants.append(String(lowered.dropLast(3)) + "y") }
+        if lowered.hasSuffix("s"), lowered.count > 1 { variants.append(String(lowered.dropLast())) }
+        if lowered.hasSuffix("y"), lowered.count > 1 { variants.append(String(lowered.dropLast()) + "ies") }
+        return variants
+    }
+
+    /// A named balance is found among the preferred kind first, then the other kind ("my House
+    /// Savings balance" is a Manual Account even though "balance" alone means connected accounts).
+    /// With no match anywhere, the preferred kind's full list is returned, as before.
+    private static func balances(_ all: [AskSpendSmartToolContext.AccountBalanceResult], preferManual: Bool, nameFilter: String?) -> [AskSpendSmartToolContext.AccountBalanceResult] {
+        guard let nameFilter, !nameFilter.isEmpty else { return filteredAccounts(all, isManual: preferManual, nameFilter: nil) }
+        func named(_ isManual: Bool) -> [AskSpendSmartToolContext.AccountBalanceResult] {
+            all.filter { $0.isManual == isManual && $0.name.localizedCaseInsensitiveContains(nameFilter) }
+        }
+        let preferred = named(preferManual)
+        if !preferred.isEmpty { return preferred }
+        let other = named(!preferManual)
+        if !other.isEmpty { return other }
+        return filteredAccounts(all, isManual: preferManual, nameFilter: nil)
+    }
+
     private static func filteredAccounts(_ all: [AskSpendSmartToolContext.AccountBalanceResult], isManual: Bool, nameFilter: String?) -> [AskSpendSmartToolContext.AccountBalanceResult] {
         let scoped = all.filter { $0.isManual == isManual }
         guard let nameFilter, !nameFilter.isEmpty else { return scoped }
@@ -127,4 +217,33 @@ enum SpendAIDataRegistry {
         It's read-only — it never changes a transaction, balance, or budget. Selections only exist \
         while the screen is open, so I can't see what's currently checked after you close it.
         """
+
+    /// SPENDAI APP KNOWLEDGE PHASE — `true` only in a DEBUG build, so a Release user asking about
+    /// "Developer Options" gets the same honest "can't find that" answer as any other made-up
+    /// feature, never a pointer to a screen that doesn't exist in their build at all.
+    private static var isDebugBuild: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Renders ONE catalog entry per `SpendAIAppKnowledgeIntent` — navigation questions get the
+    /// breadcrumb + short action; definition questions get the plain explanation (+ an important
+    /// note, if any). A `navigationPath`-less entry (a pure term/concept, e.g. "Saved") always
+    /// answers with its definition regardless of intent, since there is nowhere to send someone.
+    private static func description(for entry: SpendAIAppKnowledgeEntry, intent: SpendAIAppKnowledgeIntent) -> String {
+        guard intent == .navigation, let navigationPath = entry.navigationPath else {
+            if let notes = entry.importantNotes, !notes.isEmpty {
+                return "\(entry.purpose) \(notes)"
+            }
+            return entry.purpose
+        }
+        if let instructions = entry.instructions, !instructions.isEmpty {
+            return "Go to \(navigationPath). \(instructions)"
+        }
+        return "Go to \(navigationPath)."
+    }
 }
+#endif

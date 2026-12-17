@@ -106,10 +106,13 @@ struct AccountListView: View {
                     // wordmark via the one shared `SpendAILauncherControl` (never a per-screen
                     // duplicate). Explicit leading padding guards against the pill clipping its
                     // leading edge now that this control is first.
-                    SpendAILauncherControl(glyphSize: 28) {
-                        isPresentingAskSpendSmart = true
-                    }
-                    .padding(.leading, Theme.Spacing.xs)
+#if DEBUG
+                        SpendAILauncherControl(glyphSize: 28) {
+                            isPresentingAskSpendSmart = true
+                        }
+                        .padding(.leading, Theme.Spacing.xs)
+                    
+#endif
 
                     Button {
                         isPresentingAdd = true
@@ -122,9 +125,11 @@ struct AccountListView: View {
             .sheet(isPresented: $isPresentingAdd) {
                 AddAccountView()
             }
+#if DEBUG
             .sheet(isPresented: $isPresentingAskSpendSmart) {
                 AskSpendSmartView(screenContext: .manualAccounts)
             }
+#endif
             .sheet(item: $accountPendingEdit) { account in
                 AddAccountView(account: account)
             }

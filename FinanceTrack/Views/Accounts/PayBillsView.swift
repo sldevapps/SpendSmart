@@ -29,8 +29,11 @@ struct PayBillsView: View {
     /// groups" in the sense this feature describes, so they're intentionally excluded here.
     private static let timingGroups: [PlanTiming] = [.beginningMonth, .midMonth, .endMonth]
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — only bills belonging to THIS account's Monthly Plan, never
+    /// another account's. Paying a bill here can never mark a different account's same-named bill
+    /// paid, since the two are now entirely separate `RecurringExpense` rows.
     private var activeRecurringExpenses: [RecurringExpense] {
-        allRecurringExpenses.filter { $0.isActive }
+        allRecurringExpenses.filter { $0.isActive && $0.planAccount?.id == account.id }
     }
 
     private func bills(for timing: PlanTiming) -> [RecurringExpense] {

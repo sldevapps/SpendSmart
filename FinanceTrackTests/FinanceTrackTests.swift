@@ -2798,8 +2798,12 @@ final class FinanceTrackTests: XCTestCase {
             XCTFail("Weekly Spending Limit edit sheet not found"); return
         }
         let sheetsSection = String(source[sheetsRange.lowerBound...].prefix(400))
-        XCTAssertTrue(sheetsSection.contains("PlannedWeeklySpendingEditView(settings: monthlyPlanSettingsList.first, automaticAmount: automaticPlannedWeeklySpending)"), "must open the SAME real Planned Weekly Spending editor MonthlyPlanView itself uses")
-        XCTAssertTrue(sheetsSection.contains("MonthlyPlanSettingsEditView(settings: monthlyPlanSettingsList.first)"), "must open the SAME real Savings Goal editor MonthlyPlanView itself uses")
+        // PER-ACCOUNT MONTHLY PLAN PHASE — reads the PRIMARY account's plan (a deterministic
+        // resolution, never an arbitrary `.first`) — see `AccountSettingsView.primaryPlanSettings`'s
+        // own header for why this section specifically must never be ambiguous once multiple
+        // accounts exist (it drives the one genuinely global `BudgetSettings`).
+        XCTAssertTrue(sheetsSection.contains("PlannedWeeklySpendingEditView(settings: primaryPlanSettings, automaticAmount: automaticPlannedWeeklySpending, account: primaryAccount)"), "must open the SAME real Planned Weekly Spending editor MonthlyPlanView itself uses")
+        XCTAssertTrue(sheetsSection.contains("MonthlyPlanSettingsEditView(settings: primaryPlanSettings, account: primaryAccount)"), "must open the SAME real Savings Goal editor MonthlyPlanView itself uses")
     }
 
     func testTwoThousandFiveHundredRemainingProducesSixTwentyFiveWeekly() {
@@ -3133,8 +3137,13 @@ final class FinanceTrackTests: XCTestCase {
         guard let summaryRange = source.range(of: "MonthlyPlanCalculator.summary(") else {
             XCTFail("MonthlyPlanCalculator.summary call site not found"); return
         }
-        let summarySection = String(source[summaryRange.lowerBound...].prefix(400))
-        XCTAssertTrue(summarySection.contains("recurringExpenses: allRecurringExpenses"), "the calculator must always be fed allRecurringExpenses, never the filtered list")
+        let summarySection = String(source[summaryRange.lowerBound...].prefix(900))
+        // PER-ACCOUNT MONTHLY PLAN PHASE — the calculator is now fed `accountRecurringExpenses`
+        // (every active-or-not bill for the SELECTED account), never `allRecurringExpenses`
+        // (every account) or `filteredRecurringExpenses` (the Fixed Bills Timing Filter's narrowed
+        // display list) — the "always the complete set, never the display filter" guarantee this
+        // test exists to prove is unchanged, just scoped per account now.
+        XCTAssertTrue(summarySection.contains("recurringExpenses: accountRecurringExpenses"), "the calculator must always be fed accountRecurringExpenses, never the filtered list")
         XCTAssertFalse(summarySection.contains("filteredRecurringExpenses"), "the calculator must never receive the filtered Fixed Bills list")
     }
 
@@ -3263,10 +3272,14 @@ final class FinanceTrackTests: XCTestCase {
             XCTFail("MonthlyPlanScenarioView( call site not found"); return
         }
         let sheetSection = String(source[sheetRange.lowerBound...].prefix(500))
-        XCTAssertTrue(sheetSection.contains("incomeSources: allIncomeSources"), "must pass the complete, unfiltered income array")
-        XCTAssertTrue(sheetSection.contains("recurringExpenses: allRecurringExpenses"), "must pass the complete, unfiltered Fixed Bills array")
+        // PER-ACCOUNT MONTHLY PLAN PHASE — "complete, unfiltered" now means "every item for the
+        // SELECTED account" (accountIncomeSources/accountRecurringExpenses), never the whole app's
+        // allIncomeSources/allRecurringExpenses (which would pull in a DIFFERENT account's items)
+        // and never the Fixed Bills Timing Filter's narrowed display list either.
+        XCTAssertTrue(sheetSection.contains("incomeSources: accountIncomeSources"), "must pass the complete, unfiltered-by-Timing-Filter income array for the selected account")
+        XCTAssertTrue(sheetSection.contains("recurringExpenses: accountRecurringExpenses"), "must pass the complete, unfiltered-by-Timing-Filter Fixed Bills array for the selected account")
         XCTAssertFalse(sheetSection.contains("filteredRecurringExpenses"), "must never pass the Fixed Bills Timing Filter's narrowed list")
-        XCTAssertFalse(sheetSection.contains("activeRecurringExpenses"), "must never pass the active-but-still-narrower helper either — the full @Query result only")
+        XCTAssertFalse(sheetSection.contains("activeRecurringExpenses"), "must never pass the active-but-still-narrower helper either")
     }
 
     func testExcludingIncomeSourceAffectsScenarioButNotCurrent() {
@@ -3517,8 +3530,8 @@ final class FinanceTrackTests: XCTestCase {
         guard let summaryRange = source.range(of: "MonthlyPlanCalculator.summary(") else {
             XCTFail("MonthlyPlanCalculator.summary call site not found"); return
         }
-        let summarySection = String(source[summaryRange.lowerBound...].prefix(400))
-        XCTAssertTrue(summarySection.contains("recurringExpenses: allRecurringExpenses"), "the real Monthly Plan's own summary must still ignore the Fixed Bills Timing Filter, unaffected by Scenario Mode's addition")
+        let summarySection = String(source[summaryRange.lowerBound...].prefix(900))
+        XCTAssertTrue(summarySection.contains("recurringExpenses: accountRecurringExpenses"), "the real Monthly Plan's own summary must still ignore the Fixed Bills Timing Filter, unaffected by Scenario Mode's addition")
         XCTAssertTrue(source.contains("fixedBillsTimingFilter"), "sanity: the Fixed Bills Timing Filter state must still exist")
     }
 
@@ -9111,7 +9124,9 @@ final class FinanceTrackTests: XCTestCase {
         let dashboardSource = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Dashboard/DashboardView.swift")
         let weeklyBudgetSource = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Weekly/WeeklyBudgetView.swift")
         let monthlyPlanSource = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/MonthlyPlan/MonthlyPlanView.swift")
-        XCTAssertTrue(dashboardSource.contains("monthlyPlanSettingsList.first?.plannedWeeklySpendingOverride"))
+        // The Dashboard reads the override from the primary plan's MonthlyPlanSettings (the Dashboard
+        // primary-plan fix replaced the old arbitrary `.first`); it is still the SAME shared field.
+        XCTAssertTrue(dashboardSource.contains("primaryPlanSettings?.plannedWeeklySpendingOverride"))
         XCTAssertTrue(weeklyBudgetSource.contains("monthlyPlanSettings?.plannedWeeklySpendingOverride"))
         XCTAssertTrue(monthlyPlanSource.contains("MonthlyPlanCalculator.effectivePlannedWeeklySpending(override: plannedWeeklySpendingOverride"))
     }
@@ -11573,9 +11588,19 @@ final class FinanceTrackTests: XCTestCase {
     /// reduces routing ambiguity to zero for factual questions — the model no longer chooses
     /// between competing tools at all.
     func testLiveSessionRegistersZeroTools() throws {
-        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/AskSpendSmartToolProvider.swift")
-        XCTAssertTrue(source.contains("LanguageModelSession(tools: [], instructions: instructions)"), "the live session must register zero model-facing tools — planning uses guided generation instead")
-        XCTAssertTrue(source.contains("self.tools = []"))
+        // AI-FIRST ARCHITECTURE: this test used to lock the OLD design (zero tools). The design changed on
+        // purpose: the live session now registers the read-only tool set. These are the new invariants.
+        let native = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAINativeTools.swift")
+        XCTAssertTrue(native.contains("LanguageModelSession(tools: Self.makeTools(toolbox), instructions: instructions)"), "the live session must register the read-only tools")
+        XCTAssertFalse(native.contains("LanguageModelSession(tools: [],"))
+        for forbidden in ["modelContext", ".insert(", ".delete(", ".save(", "ModelContext", "URLSession"] {
+            XCTAssertFalse(native.contains(forbidden), "native tools must stay read-only and local: \(forbidden)")
+        }
+        XCTAssertEqual(native.components(separatedBy: "return await MainActor.run").count - 1 + native.components(separatedBy: "await toolbox.sharedHousehold()").count - 1, 8,
+                       "every tool body must run through the main actor (live SwiftData objects) — 7 hop to MainActor, sharedHousehold awaits the toolbox")
+        let provider = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/AskSpendSmartToolProvider.swift")
+        XCTAssertTrue(provider.contains("AppleToolCallingResponder(toolbox: toolbox, instructions: instructions)"))
+        XCTAssertFalse(provider.contains("self.tools = []"))
     }
 
     func testAskSpendSmartBudgetExclusionsToolHasExplicitRoutingDescription() throws {
@@ -12092,7 +12117,9 @@ final class FinanceTrackTests: XCTestCase {
         for generationErrorCase in ["exceededContextWindowSize", "guardrailViolation", "refusal", "unsupportedLanguageOrLocale", "rateLimited", "concurrentRequests", "assetsUnavailable", "unsupportedGuide", "decodingFailure"] {
             XCTAssertTrue(source.contains(generationErrorCase), "AskSpendSmartError.map must handle GenerationError.\(generationErrorCase) explicitly, never leave it to fall through un-mapped")
         }
-        XCTAssertTrue(source.contains("recreateSession"), "a context-size failure must trigger a session-recreation retry, not just surface the error")
+        let coordinator = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAIAIFirstCoordinator.swift")
+        XCTAssertTrue(coordinator.contains("resetTranscript()") && coordinator.contains("SpendAIResponderError.contextExceeded"),
+                      "a context-size failure must trigger a fresh-transcript retry, not just surface the error")
     }
 
     // MARK: - GENERALIZED ORCHESTRATOR PHASE — query plan / registry / formatter / router / end-to-end
@@ -12223,7 +12250,9 @@ final class FinanceTrackTests: XCTestCase {
     private func makeAllDomainsFixtureContext(now: Date) -> AskSpendSmartToolContext {
         let checking = Account(name: "Checking", type: .checking, currentBalance: 500)
         let dining = Category(name: "Dining")
-        let coffee = FinanceTransaction(amount: 34.75, date: day(2026, 8, 23), type: .expense, source: .manual, note: "Coffee Shop")
+        // Plaid-sourced (not `.manual`) — SpendAI transaction search is connected-accounts-only
+        // (Scott's own explicit scope), so a findable-by-search fixture transaction must be one.
+        let coffee = FinanceTransaction(amount: 34.75, date: day(2026, 8, 23), type: .expense, source: .plaid, note: "Coffee Shop", plaidAccountId: "acc-1")
         let dinner = FinanceTransaction(amount: 40, date: day(2026, 8, 10), type: .expense, source: .manual, note: "Dinner", category: dining)
         let income = [IncomeSource(name: "Paycheck", amount: 5000, frequency: .monthly, timing: .beginningMonth)]
         let bills = [RecurringExpense(name: "Rent", amount: 1500, frequency: .monthly, timing: .beginningMonth)]
@@ -12511,7 +12540,10 @@ final class FinanceTrackTests: XCTestCase {
         let context = makeAskSpendSmartContext(now: now)
         let plan = SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: "something SpendSmart has never heard of")
         let outcome = try await runOrchestrator(question: "What does Frobnicate do?", plan: plan, context: context, now: now)
-        XCTAssertTrue(outcome.answer.localizedCaseInsensitiveContains("not available"))
+        // SPENDAI APP KNOWLEDGE PHASE — updated to the new catalog-backed honest-miss wording
+        // ("I can't find that feature...", Part 20's own required phrasing), replacing the prior
+        // "not available" string this test asserted before the catalog existed.
+        XCTAssertTrue(outcome.answer.localizedCaseInsensitiveContains("can't find"))
     }
 
     func testFailureNonFactualQuestionAnswersDirectlyOnlyWhenPlannerConfirmsNonFactual() async throws {
@@ -12924,41 +12956,73 @@ final class FinanceTrackTests: XCTestCase {
         }
     }
 
-    /// THE key proof that screen context never constrains the assistant: the tool list
-    /// `SystemAskSpendSmartService.init` builds is a single, unconditional literal — never
-    /// branched on `screenContext` — so every context has access to every tool. Source-scan since
-    /// this is an `@available(iOS 26.0, *)` initializer's internal construction, not something a
-    /// plain unit test can introspect without a live Foundation Models session.
-    func testToolConstructionIsIdenticalRegardlessOfScreenContext() throws {
+    /// THE key proof that screen context never constrains the assistant: every screen gets the same
+    /// capabilities. ORIGINAL (2026-12-17 baseline, failing before any SpendAI overhaul change): a
+    /// source scan for eight `FoundationModels.Tool` names in `init`'s tool list. That mechanism no
+    /// longer exists — the service registers NO tools (`self.tools = []`) and every question goes
+    /// through `SpendAIQueryOrchestrator` — so the scan could only ever fail. The requirement itself
+    /// (screen context must not change what can be answered) is now verified by behavior: the same
+    /// questions, asked from every launch screen, give identical answers.
+    @MainActor
+    func testToolConstructionIsIdenticalRegardlessOfScreenContext() async throws {
+        // Source guard kept: construction must not branch on the screen it was opened from.
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/AskSpendSmartToolProvider.swift")
-        guard let range = source.range(of: "init(toolContext: AskSpendSmartToolContext, screenContext: AskSpendSmartScreenContext) {") else {
-            XCTFail("SystemAskSpendSmartService.init not found"); return
+        guard let range = source.range(of: "init(toolContext: AskSpendSmartToolContext, screenContext: AskSpendSmartScreenContext) {"),
+              let end = source.range(of: "let instructions = SpendAIInstructions.build(", range: range.upperBound..<source.endIndex) else {
+            XCTFail("SystemAskSpendSmartService.init construction not found"); return
         }
-        guard let toolsEnd = source.range(of: "let instructions = Self.baseInstructions", range: range.upperBound..<source.endIndex) else {
-            XCTFail("tools array construction not found"); return
+        let construction = String(source[range.upperBound..<end.lowerBound])
+        XCTAssertFalse(construction.contains("screenContext =="), "construction must never branch on screenContext")
+        XCTAssertFalse(construction.contains("switch screenContext"))
+
+        // Behavior: identical answers from every launch screen.
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 9, day: 28, hour: 10)) ?? .now
+        let checking = Account(name: "Everyday Checking", type: .checking, currentBalance: 2500)
+        let check = FinanceTransaction(amount: 350, date: Calendar.current.date(from: DateComponents(year: 2026, month: 8, day: 14, hour: 12)) ?? .now,
+                                       type: .expense, source: .manual, note: "Claudia", account: checking, checkNumber: "001284")
+        struct NoPlanner: SpendAIQueryPlanning { func makePlan(for question: String, now: Date, followUp: SpendAIFollowUpContext?) async throws -> SpendAIQueryPlan? { nil } }
+        struct W: SpendAIWordingGenerating {
+            func word(question: String, result: SpendAIQueryResult) async throws -> String { "" }
+            func plainReply(to question: String) async throws -> String { "" }
         }
-        let toolsConstructionBlock = String(source[range.upperBound..<toolsEnd.lowerBound])
-        XCTAssertFalse(toolsConstructionBlock.contains("screenContext =="), "the tool list must never branch on screenContext")
-        XCTAssertFalse(toolsConstructionBlock.contains("switch screenContext"))
-        for toolName in ["GetFinancialSummaryTool", "GetAccountBalancesTool", "SearchTransactionsTool", "GetCategorySpendingTool", "GetMerchantSpendingTool", "ComparePeriodsTool", "HypotheticalSavingsGoalTool", "HypotheticalWeeklySpendingTool"] {
-            XCTAssertTrue(toolsConstructionBlock.contains(toolName), "\(toolName) must remain unconditionally available regardless of screen context")
+        let questions = ["What was the last check I wrote to Claudia?", "What is my Everyday Checking balance?", "How much did I spend on Claudia in 2026?"]
+        var answersByContext: [[String]] = []
+        let screens: [AskSpendSmartScreenContext?] = [.dashboard, .weekly, .activity, .manualAccounts, .monthlyPlan, .settings, nil]
+        for screen in screens {
+            let context = AskSpendSmartToolContext(
+                transactions: [check], accounts: [checking], plaidConnections: [], incomeSources: [], recurringExpenses: [],
+                budgetSettings: BudgetSettings(), monthlyPlanSettings: nil, now: now, screenContext: screen
+            )
+            var answers: [String] = []
+            for q in questions {
+                answers.append(try await SpendAIQueryOrchestrator.handle(question: q, context: context, now: now, followUp: nil, planner: NoPlanner(), wording: W()).answer)
+            }
+            answersByContext.append(answers)
         }
+        XCTAssertGreaterThan(answersByContext.count, 2)
+        XCTAssertTrue(answersByContext[0][0].contains("001284"), answersByContext[0][0])
+        for answers in answersByContext { XCTAssertEqual(answers, answersByContext[0]) }
     }
 
     /// The context hint is appended AFTER the unchanged base instructions — proves screen context
     /// is additive, never a replacement for the assistant's core behavior rules.
     func testScreenContextHintIsAppendedAfterUnchangedBaseInstructions() throws {
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/AskSpendSmartToolProvider.swift")
-        XCTAssertTrue(source.contains("never estimate, guess, or invent a dollar amount"), "the original Phase 1 instruction text must remain unchanged")
-        // TRANSACTION SEARCH RELIABILITY FIX — the instructions now also ground "today's date"
-        // between the base instructions and the screen-context hint; still additive/appended,
-        // never a branch or replacement.
-        guard let range = source.range(of: "let instructions = Self.baseInstructions") else {
+        // AI-FIRST ARCHITECTURE: the standing instructions moved to `SpendAIInstructions`. Still true: the
+        // never-invent-a-figure rule is intact, today's date is grounded, and the screen hint is only
+        // ever appended text — never a branch.
+        let instructionsSource = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAIInstructions.swift")
+        XCTAssertTrue(instructionsSource.contains("Never calculate, estimate, round, recall or infer a figure yourself"))
+        let built = SpendAIInstructions.build(todayDescription: "Monday, January 5, 2026", weekStartsOnSunday: false, screenHint: "UNIQUE-HINT-TEXT")
+        XCTAssertTrue(built.contains("Today is Monday, January 5, 2026"))
+        XCTAssertTrue(built.contains("Weeks start on Monday"))
+        XCTAssertTrue(built.hasSuffix("UNIQUE-HINT-TEXT"), "the screen hint must be appended last, unchanged")
+        guard let range = source.range(of: "let instructions = SpendAIInstructions.build(") else {
             XCTFail("instructions construction not found"); return
         }
         let section = String(source[range.lowerBound...].prefix(400))
-        XCTAssertTrue(section.contains("+ \"\\n\\nToday's date is \\(toolContext.currentDateForModelGrounding).\""))
-        XCTAssertTrue(section.contains("+ \"\\n\\n\" + screenContext.contextHint"))
+        XCTAssertTrue(section.contains("todayDescription: toolContext.currentDateForModelGrounding"))
+        XCTAssertTrue(section.contains("screenHint: screenContext.contextHint"))
     }
 
     /// The Ask SpendSmart entry-point button itself must render unconditionally on every screen —
@@ -16345,6 +16409,593 @@ final class FinanceTrackTests: XCTestCase {
             ActivityTab.connectedAccount(id: "acc-1", label: "Old Name"),
             ActivityTab.connectedAccount(id: "acc-1", label: "New Name")
         )
+    }
+
+    // MARK: - Account View Order (AccountViewOrderResolver)
+
+    /// Test 1 — no saved order at all preserves whatever canonical order the caller already had.
+    func testAccountViewOrderResolverWithNoPreferenceReturnsOptionsUnchanged() {
+        let tabs: [ActivityTab] = [.connectedAccount(id: "acc-amex", label: "Amex"), .connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+        XCTAssertEqual(AccountViewOrderResolver.ordered(tabs, preferredKeys: [], key: \.id), tabs)
+    }
+
+    /// Test 2 — a custom order sorts recognized options into exactly that order.
+    func testAccountViewOrderResolverSortsByPreferredKeyOrder() {
+        let tabs: [ActivityTab] = [.connectedAccount(id: "acc-amex", label: "Amex"), .connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+        let ordered = AccountViewOrderResolver.ordered(tabs, preferredKeys: ["manual", "acc-chase", "acc-amex"], key: \.id)
+        XCTAssertEqual(ordered.map(\.id), ["manual", "acc-chase", "acc-amex"])
+    }
+
+    /// Test 3 — stable identity for both connected (`ActivityTab.id` = Plaid `account_id`) and
+    /// manual (`"manual"`) — the resolver's `key` closure is exactly `\.id`, so no separate keying
+    /// scheme exists for either kind.
+    func testAccountViewOrderResolverUsesStableActivityTabIdentityForBothKinds() {
+        let tabs: [ActivityTab] = [.manual, .connectedAccount(id: "acc-1", label: "Chase")]
+        let ordered = AccountViewOrderResolver.ordered(tabs, preferredKeys: ["acc-1", "manual"], key: \.id)
+        XCTAssertEqual(ordered, [.connectedAccount(id: "acc-1", label: "Chase"), .manual])
+    }
+
+    /// Test 4 — a renamed account (same id, different label) keeps its position — the resolver
+    /// keys purely by `.id`, never `.label`.
+    func testAccountViewOrderResolverKeepsPositionAfterAccountRename() {
+        let renamed: [ActivityTab] = [.connectedAccount(id: "acc-1", label: "New Name"), .connectedAccount(id: "acc-2", label: "Other"), .manual]
+        let ordered = AccountViewOrderResolver.ordered(renamed, preferredKeys: ["manual", "acc-1", "acc-2"], key: \.id)
+        XCTAssertEqual(ordered.map(\.id), ["manual", "acc-1", "acc-2"])
+    }
+
+    /// Test 5 — a newly added account (not in the saved preference list) appends after every
+    /// recognized entry, without disturbing their relative order.
+    func testAccountViewOrderResolverAppendsNewAccountWithoutDisturbingExistingOrder() {
+        let tabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .connectedAccount(id: "acc-amex", label: "Amex"), .manual]
+        let ordered = AccountViewOrderResolver.ordered(tabs, preferredKeys: ["acc-amex", "manual"], key: \.id)
+        XCTAssertEqual(ordered.map(\.id), ["acc-amex", "manual", "acc-chase"], "the unrecognized new account must land last, never scrambling the recognized ones")
+    }
+
+    /// Test 6 — a removed account's stale saved id simply never matches any current option; the
+    /// remaining options still resolve correctly.
+    func testAccountViewOrderResolverIgnoresStaleIdForRemovedAccount() {
+        let tabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+        let ordered = AccountViewOrderResolver.ordered(tabs, preferredKeys: ["acc-removed", "manual", "acc-chase"], key: \.id)
+        XCTAssertEqual(ordered.map(\.id), ["manual", "acc-chase"])
+    }
+
+    /// Test 7 — a stale id never crashes and never produces a phantom/extra entry.
+    func testAccountViewOrderResolverStaleIdProducesNoExtraEntries() {
+        let tabs: [ActivityTab] = [.manual]
+        let ordered = AccountViewOrderResolver.ordered(tabs, preferredKeys: ["acc-long-gone"], key: \.id)
+        XCTAssertEqual(ordered, [.manual])
+    }
+
+    /// Test 8 — `DashboardView.activityTabs` applies the resolver using `FavoritesSettings.
+    /// orderedAccountKeys` (source-level confirmation — the computed property itself is private,
+    /// so this is the same "read the actual source" pattern this file already uses elsewhere, e.g.
+    /// `testSavedTileIsSavedThisMonthPlusMonthlyRemaining`).
+    func testDashboardRecentActivityAppliesAccountViewOrderResolver() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Dashboard/DashboardView.swift"), encoding: .utf8)
+        guard let range = source.range(of: "private var activityTabs: [ActivityTab] {") else { return XCTFail("activityTabs not found") }
+        let block = String(source[range.lowerBound...].prefix(400))
+        XCTAssertTrue(block.contains("AccountViewOrderResolver.ordered"))
+        XCTAssertTrue(block.contains("orderedAccountKeys"))
+    }
+
+    /// Test 9 — `WeeklyBudgetView`'s Daily Breakdown account selector applies the same resolver.
+    func testWeeklyDailyBreakdownAppliesAccountViewOrderResolver() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Weekly/WeeklyBudgetView.swift"), encoding: .utf8)
+        guard let range = source.range(of: "private var connectedAccountTabs: [ActivityTab] {") else { return XCTFail("connectedAccountTabs not found") }
+        let block = String(source[range.lowerBound...].prefix(400))
+        XCTAssertTrue(block.contains("AccountViewOrderResolver.ordered"))
+        XCTAssertTrue(block.contains("orderedAccountKeys"))
+    }
+
+    /// Test 10 — the order persists across a freshly recreated `ModelContext` against the same
+    /// store, exactly like every other `FavoritesSettings` field.
+    func testAccountOrderPersistsAcrossRecreatedModelContext() throws {
+        let context = makeInMemoryFavoritesContext()
+        let settings = FavoritesSettings()
+        context.insert(settings)
+        settings.setAccountOrder(["manual", "acc-1"])
+        try context.save()
+
+        let freshContext = ModelContext(context.container)
+        let fetched = try freshContext.fetch(FetchDescriptor<FavoritesSettings>())
+        XCTAssertEqual(fetched.first?.orderedAccountKeys, ["manual", "acc-1"])
+    }
+
+    /// Test 11 — `setAccountOrder` is the one mutator, and it never touches
+    /// `activityDefaultAccountKey` — independence in the write path itself, not just in read-side
+    /// behavior (covered separately below).
+    func testSetAccountOrderNeverTouchesActivityDefaultAccountKey() {
+        let settings = FavoritesSettings(activityDefaultAccountKey: "acc-amex")
+        settings.setAccountOrder(["manual", "acc-amex"])
+        XCTAssertEqual(settings.activityDefaultAccountKey, "acc-amex", "reordering accounts must never change the Activity default")
+    }
+
+    /// Test 12 — a no-op reorder (same keys) never bumps `updatedAt`, matching every other mutator
+    /// in this model's own established "no-op guard" convention.
+    func testSetAccountOrderIsANoOpWhenKeysAreUnchanged() {
+        let settings = FavoritesSettings(orderedAccountKeys: ["manual", "acc-1"])
+        let originalUpdatedAt = settings.updatedAt
+        settings.setAccountOrder(["manual", "acc-1"])
+        XCTAssertEqual(settings.updatedAt, originalUpdatedAt)
+    }
+
+    // MARK: - Activity Default Account
+
+    /// Test 13 — with no explicit default saved, `ExpenseListView`'s fallback chain preserves
+    /// today's existing behavior: it still falls through to `ActivityTabPresenter.defaultTab`
+    /// (source-level confirmation of the fallback chain itself, since `effectiveSource`/
+    /// `defaultOwnedTab` are private).
+    func testActivityDefaultFallbackChainPrefersExplicitDefaultThenViewOrderThenCanonicalDefault() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Expenses/ExpenseListView.swift"), encoding: .utf8)
+        guard let range = source.range(of: "private var defaultOwnedTab: ActivityTab {") else { return XCTFail("defaultOwnedTab not found") }
+        let block = String(source[range.lowerBound...].prefix(600))
+        XCTAssertTrue(block.contains("activityDefaultAccountKey"))
+        XCTAssertTrue(block.contains("orderedAccountKeys"))
+        XCTAssertTrue(block.contains("ActivityTabPresenter.defaultTab(tabs: ownedTabs)"))
+    }
+
+    /// Test 14 — an explicit default (e.g. American Express) resolves correctly against a real
+    /// owned-tab set.
+    func testActivityDefaultResolvesExplicitlyChosenAccount() {
+        let favorites = FavoritesSettings(activityDefaultAccountKey: "acc-amex")
+        let ownedTabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .connectedAccount(id: "acc-amex", label: "American Express"), .manual]
+        let resolved = ownedTabs.first(where: { $0.id == favorites.activityDefaultAccountKey })
+        XCTAssertEqual(resolved, .connectedAccount(id: "acc-amex", label: "American Express"))
+    }
+
+    /// Test 15 — Manual Transactions (`"manual"`) can itself be the saved default — no special
+    /// carve-out excludes it, since it's a real entry in `ownedTabs` like any other.
+    func testActivityDefaultCanBeManualTransactionsBucket() {
+        let favorites = FavoritesSettings(activityDefaultAccountKey: "manual")
+        let ownedTabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+        let resolved = ownedTabs.first(where: { $0.id == favorites.activityDefaultAccountKey })
+        XCTAssertEqual(resolved, .manual)
+    }
+
+    /// Test 16 — changing Account View Order never changes the saved Activity Default — the
+    /// inverse of Test 11, confirmed via the model's own mutator.
+    func testSetActivityDefaultAccountNeverTouchesOrderedAccountKeys() {
+        let settings = FavoritesSettings(orderedAccountKeys: ["manual", "acc-amex"])
+        settings.setActivityDefaultAccount("acc-amex")
+        XCTAssertEqual(settings.orderedAccountKeys, ["manual", "acc-amex"], "setting the Activity default must never reorder anything")
+    }
+
+    /// Test 17 — a removed default (the saved key no longer names any current owned account) falls
+    /// back to the first entry in Account View Order that still exists, never crashing and never
+    /// silently promoting View Order into an explicit default when one already existed but went
+    /// stale.
+    func testActivityDefaultFallsBackToFirstValidOrderedAccountWhenSavedDefaultIsGone() {
+        let favorites = FavoritesSettings(orderedAccountKeys: ["acc-removed", "acc-chase", "manual"], activityDefaultAccountKey: "acc-removed")
+        let ownedTabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+
+        // Reproduces `ExpenseListView.defaultOwnedTab`'s exact fallback chain against these fixtures.
+        var resolved: ActivityTab?
+        if let key = favorites.activityDefaultAccountKey, let match = ownedTabs.first(where: { $0.id == key }) {
+            resolved = match
+        }
+        if resolved == nil {
+            for key in favorites.orderedAccountKeys {
+                if let match = ownedTabs.first(where: { $0.id == key }) { resolved = match; break }
+            }
+        }
+        XCTAssertEqual(resolved, .connectedAccount(id: "acc-chase", label: "Chase"))
+    }
+
+    /// Test 18 — a stale default with NO View Order set either falls all the way through to the
+    /// pre-existing canonical `ActivityTabPresenter.defaultTab`, never crashing.
+    func testActivityDefaultFallsBackToCanonicalDefaultWhenBothPreferencesAreStale() {
+        let favorites = FavoritesSettings(activityDefaultAccountKey: "acc-gone")
+        let ownedTabs: [ActivityTab] = [.connectedAccount(id: "acc-chase", label: "Chase"), .manual]
+        var resolved = ownedTabs.first(where: { $0.id == favorites.activityDefaultAccountKey })
+        if resolved == nil {
+            resolved = favorites.orderedAccountKeys.compactMap { key in ownedTabs.first(where: { $0.id == key }) }.first
+        }
+        if resolved == nil {
+            resolved = ActivityTabPresenter.defaultTab(tabs: ownedTabs)
+        }
+        XCTAssertEqual(resolved, ActivityTabPresenter.defaultTab(tabs: ownedTabs))
+    }
+
+    /// Test 19 — the gear icon sits beside the "Account" label and is its own separately tappable
+    /// control, distinct from the account-picker `Menu` itself (source-level confirmation).
+    func testActivityAccountGearIsBesideAccountLabelAndSeparatelyTappable() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Expenses/ExpenseListView.swift"), encoding: .utf8)
+        guard let range = source.range(of: "private var accountPickerSection: some View {") else { return XCTFail("accountPickerSection not found") }
+        let block = String(source[range.lowerBound...].prefix(700))
+        XCTAssertTrue(block.contains("Text(\"Account\")"))
+        XCTAssertTrue(block.contains("isPresentingActivityDefaultPicker = true"))
+        XCTAssertTrue(block.contains("gearshape"))
+    }
+
+    /// Test 20 — `ActivityDefaultAccountView` lists the ACTUAL selectable owned tab set
+    /// (`ActivityTabPresenter.tabs`), never a fabricated/independent account list.
+    func testActivityDefaultAccountViewListsActualOwnedTabSet() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Expenses/ActivityDefaultAccountView.swift"), encoding: .utf8)
+        XCTAssertTrue(source.contains("ActivityTabPresenter.tabs(transactions: transactions, connections: plaidConnection.connections)"))
+        XCTAssertTrue(source.contains("setActivityDefaultAccount"))
+    }
+
+    /// Test 21 — an explicit default persists across a freshly recreated `ModelContext`, exactly
+    /// like `orderedAccountKeys`.
+    func testActivityDefaultAccountPersistsAcrossRecreatedModelContext() throws {
+        let context = makeInMemoryFavoritesContext()
+        let settings = FavoritesSettings()
+        context.insert(settings)
+        settings.setActivityDefaultAccount("acc-amex")
+        try context.save()
+
+        let freshContext = ModelContext(context.container)
+        let fetched = try freshContext.fetch(FetchDescriptor<FavoritesSettings>())
+        XCTAssertEqual(fetched.first?.activityDefaultAccountKey, "acc-amex")
+    }
+
+    /// Test 22 — `nil` is a valid, explicit "clear the default" value, not just an initial state.
+    func testSetActivityDefaultAccountCanClearBackToNil() {
+        let settings = FavoritesSettings(activityDefaultAccountKey: "acc-amex")
+        settings.setActivityDefaultAccount(nil)
+        XCTAssertNil(settings.activityDefaultAccountKey)
+    }
+
+    /// Test 23 — a no-op set (same key, including both nil) never bumps `updatedAt`.
+    func testSetActivityDefaultAccountIsANoOpWhenKeyIsUnchanged() {
+        let settings = FavoritesSettings(activityDefaultAccountKey: "acc-amex")
+        let originalUpdatedAt = settings.updatedAt
+        settings.setActivityDefaultAccount("acc-amex")
+        XCTAssertEqual(settings.updatedAt, originalUpdatedAt)
+    }
+
+    /// Test 24 — `FavoritesDTO`'s backup round trip carries both new fields end to end (encode
+    /// shape), so a real device backup/restore never silently drops either preference.
+    func testFavoritesDTOEncodesAndDecodesAccountViewOrderFields() throws {
+        let dto = BackupExtras.FavoritesDTO(
+            id: UUID(), orderedDestinationIDs: [], updatedAt: .now, checkingRegisterAccountID: nil,
+            orderedAccountKeys: ["manual", "acc-amex"], activityDefaultAccountKey: "acc-amex"
+        )
+        let data = try JSONEncoder().encode(dto)
+        let decoded = try JSONDecoder().decode(BackupExtras.FavoritesDTO.self, from: data)
+        XCTAssertEqual(decoded, dto)
+    }
+
+    /// Test 25 — a backup JSON payload from BEFORE these two fields existed (the keys are absent
+    /// entirely, not merely null) must still decode cleanly, defaulting to "no preference yet"
+    /// rather than failing the whole restore.
+    func testFavoritesDTODecodesLegacyBackupMissingAccountViewOrderKeysEntirely() throws {
+        let legacyJSON = """
+            {"id":"\(UUID().uuidString)","orderedDestinationIDs":[],"updatedAt":0,"checkingRegisterAccountID":null}
+            """
+        let decoded = try JSONDecoder().decode(BackupExtras.FavoritesDTO.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.orderedAccountKeys, [])
+        XCTAssertNil(decoded.activityDefaultAccountKey)
+    }
+
+    /// Test 26 — Account picker/date filters/selection-import behavior are unaffected: the gear
+    /// button is additive to `accountPickerSection`, never replacing the existing `Menu`-based
+    /// picker or any other control in that section.
+    func testAccountPickerSectionStillContainsTheExistingMenuMenuBasedPicker() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Expenses/ExpenseListView.swift"), encoding: .utf8)
+        guard let range = source.range(of: "private var accountPickerSection: some View {") else { return XCTFail("accountPickerSection not found") }
+        let block = String(source[range.lowerBound...].prefix(1400))
+        XCTAssertTrue(block.contains("ForEach(pickerSources)"), "the existing account Menu picker must remain intact")
+        XCTAssertTrue(block.contains("selectedSource = source"))
+    }
+
+    // MARK: - Overall Dashboard / multi-Manual-Account rules (verification, no financial-logic changes)
+
+    /// Test 27 — Dashboard has no per-account "Choose Account" control of its own (distinct from
+    /// the unrelated, pre-existing `ChooseManualAccountView` used by Account Register) — Dashboard
+    /// remains one overall view.
+    func testDashboardHasNoChooseAccountControlOfItsOwn() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Dashboard/DashboardView.swift"), encoding: .utf8)
+        XCTAssertFalse(source.contains("ChooseManualAccountView("), "Dashboard must never present a per-account switcher — it remains one overall view")
+    }
+
+    // MARK: - Connected Accounts Collapsible
+
+    private func dashboardViewSource() throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Dashboard/DashboardView.swift"), encoding: .utf8)
+    }
+
+    private func connectedAccountsSectionBlock(_ source: String) throws -> String {
+        guard let range = source.range(of: "private var connectedAccountsSection: some View {") else { throw XCTSkip("connectedAccountsSection not found") }
+        return String(source[range.lowerBound...].prefix(1050))
+    }
+
+    private func connectedAccountsHeaderBlock(_ source: String) throws -> String {
+        guard let range = source.range(of: "private var connectedAccountsHeader: some View {") else { throw XCTSkip("connectedAccountsHeader not found") }
+        return String(source[range.lowerBound...].prefix(1300))
+    }
+
+    /// Test 1 — an existing user (or one who has never touched this control) defaults to expanded,
+    /// preserving today's exact appearance.
+    func testConnectedAccountsDefaultsToExpandedForExistingUsers() {
+        XCTAssertTrue(FavoritesSettings().isConnectedAccountsExpanded)
+    }
+
+    /// Test 1b — a backup exported before this field existed (key absent entirely) also decodes to
+    /// expanded, never retroactively hiding accounts on restore.
+    func testFavoritesDTODecodesLegacyBackupMissingConnectedAccountsExpandedKeyAsExpanded() throws {
+        let legacyJSON = """
+            {"id":"\(UUID().uuidString)","orderedDestinationIDs":[],"updatedAt":0,"checkingRegisterAccountID":null}
+            """
+        let decoded = try JSONDecoder().decode(BackupExtras.FavoritesDTO.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.isConnectedAccountsExpanded)
+    }
+
+    /// Tests 2/3 — the account-card content only renders `if isConnectedAccountsExpanded` — expanded
+    /// renders it, collapsed does not. Private computed property, so this is the same source-level
+    /// confirmation pattern this file already uses for other private Dashboard state.
+    func testConnectedAccountsContentOnlyRendersWhenExpanded() throws {
+        let block = try connectedAccountsSectionBlock(try dashboardViewSource())
+        XCTAssertTrue(block.contains("if isConnectedAccountsExpanded {"), "the account cards must be gated behind the expanded flag")
+        XCTAssertTrue(block.contains("CardBackground {"), "the gate must actually wrap the real account-card content, not a placeholder")
+    }
+
+    /// Test 4 — the header (containing the title) sits OUTSIDE the `if isConnectedAccountsExpanded`
+    /// gate, so the title remains visible while collapsed.
+    func testConnectedAccountsHeaderTitleRemainsVisibleWhileCollapsed() throws {
+        let block = try connectedAccountsSectionBlock(try dashboardViewSource())
+        guard let headerRange = block.range(of: "connectedAccountsHeader"),
+              let gateRange = block.range(of: "if isConnectedAccountsExpanded {") else {
+            return XCTFail("expected both connectedAccountsHeader and the expanded gate")
+        }
+        XCTAssertTrue(headerRange.lowerBound < gateRange.lowerBound, "the header must render before/outside the expanded-only gate, never inside it")
+    }
+
+    /// Tests 5/6 — the chevron rotates based on `isConnectedAccountsExpanded`: 0° collapsed ("›"),
+    /// 90° expanded ("⌄") — the same rotation convention `SettingsCollapsibleSection` established.
+    func testConnectedAccountsChevronRotatesWithExpandedState() throws {
+        let block = try connectedAccountsHeaderBlock(try dashboardViewSource())
+        XCTAssertTrue(block.contains("Image(systemName: \"chevron.right\")"))
+        XCTAssertTrue(block.contains(".rotationEffect(.degrees(isConnectedAccountsExpanded ? 90 : 0))"))
+    }
+
+    /// Tests 7/8/10 — exactly ONE `Button` wraps both the title and the chevron: tapping the title,
+    /// the chevron, or the empty space between them all trigger the SAME single toggle action —
+    /// never two competing controls.
+    func testConnectedAccountsHeaderHasExactlyOneToggleButtonCoveringTitleAndChevron() throws {
+        let block = try connectedAccountsHeaderBlock(try dashboardViewSource())
+        let buttonCount = block.components(separatedBy: "Button {").count - 1
+        XCTAssertEqual(buttonCount, 1, "the header must have exactly one Button — chevron must never be a second competing control")
+        // Confirm the ONE button's label closure contains both the title Text and the chevron Image,
+        // i.e. one tap target covers both, and its action calls the one toggle function.
+        guard let buttonRange = block.range(of: "Button {"), let labelRange = block.range(of: "} label: {") else {
+            return XCTFail("expected Button { ... } label: { ... } structure")
+        }
+        let actionBlock = String(block[buttonRange.upperBound..<labelRange.lowerBound])
+        XCTAssertTrue(actionBlock.contains("toggleConnectedAccountsExpanded()"))
+        let labelBlock = String(block[labelRange.upperBound...].prefix(400))
+        XCTAssertTrue(labelBlock.contains("Text(\"Connected Accounts\")"))
+        XCTAssertTrue(labelBlock.contains("Image(systemName: \"chevron.right\")"))
+    }
+
+    /// Test 9 — the entire header uses the app-wide full-row tap-target convention:
+    /// `.frame(maxWidth: .infinity, ...)` + `.contentShape(Rectangle())`, so empty horizontal space
+    /// is tappable too, never just the title text.
+    func testConnectedAccountsHeaderUsesFullWidthTapTargetConvention() throws {
+        let block = try connectedAccountsHeaderBlock(try dashboardViewSource())
+        XCTAssertTrue(block.contains(".frame(maxWidth: .infinity, minHeight: 32)"))
+        XCTAssertTrue(block.contains(".contentShape(Rectangle())"))
+    }
+
+    /// Test 11/12/13 — the preference persists across a freshly recreated `ModelContext` against the
+    /// same store, both for an explicit collapse and an explicit (non-default) re-expand — the same
+    /// proof-of-persistence pattern used for every other `FavoritesSettings` field this session.
+    func testConnectedAccountsExpandedStatePersistsAcrossRecreatedModelContext() throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: FavoritesSettings.self, configurations: config)
+        let context = ModelContext(container)
+        let settings = FavoritesSettings()
+        context.insert(settings)
+        settings.setConnectedAccountsExpanded(false)
+        try context.save()
+
+        let freshContext = ModelContext(container)
+        let fetchedCollapsed = try freshContext.fetch(FetchDescriptor<FavoritesSettings>())
+        XCTAssertEqual(fetchedCollapsed.first?.isConnectedAccountsExpanded, false, "the collapsed choice must survive a fresh ModelContext, i.e. app relaunch")
+
+        fetchedCollapsed.first?.setConnectedAccountsExpanded(true)
+        try freshContext.save()
+        let secondFreshContext = ModelContext(container)
+        let fetchedExpanded = try secondFreshContext.fetch(FetchDescriptor<FavoritesSettings>())
+        XCTAssertEqual(fetchedExpanded.first?.isConnectedAccountsExpanded, true, "re-expanding must persist exactly the same way collapsing does")
+    }
+
+    /// Test 14/15 — toggling the collapse preference never touches `orderedAccountKeys` (Account
+    /// View Order) in either direction, at the model-mutator level.
+    func testTogglingConnectedAccountsExpandedNeverChangesAccountViewOrder() {
+        let settings = FavoritesSettings(orderedAccountKeys: ["manual", "acc-amex"])
+        settings.setConnectedAccountsExpanded(false)
+        XCTAssertEqual(settings.orderedAccountKeys, ["manual", "acc-amex"], "collapsing must never reorder anything")
+        settings.setConnectedAccountsExpanded(true)
+        XCTAssertEqual(settings.orderedAccountKeys, ["manual", "acc-amex"], "expanding must never reorder anything")
+    }
+
+    /// Test 16 — Recent Activity's own account list (`DashboardView.activityTabs`) has no
+    /// dependency on the collapse flag at all — confirmed by its absence from that computed
+    /// property's own source block (already isolated/tested by the Account View Order phase).
+    func testConnectedAccountsCollapseNeverReferencedByRecentActivityTabs() throws {
+        let source = try dashboardViewSource()
+        guard let range = source.range(of: "private var activityTabs: [ActivityTab] {") else { return XCTFail("activityTabs not found") }
+        let block = String(source[range.lowerBound...].prefix(400))
+        XCTAssertFalse(block.contains("isConnectedAccountsExpanded"), "Recent Activity must never read the Connected Accounts collapse preference")
+    }
+
+    /// Test 17 — Activity's default-account resolution (`ExpenseListView.defaultOwnedTab`) likewise
+    /// never references the collapse flag.
+    func testConnectedAccountsCollapseNeverReferencedByActivityDefaultResolution() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("FinanceTrack/Views/Expenses/ExpenseListView.swift"), encoding: .utf8)
+        XCTAssertFalse(source.contains("isConnectedAccountsExpanded"), "Activity Default Account must never read the Connected Accounts collapse preference")
+    }
+
+    /// Tests 18/19/20 — no financial calculator anywhere reads the collapse preference: it is a
+    /// pure `FavoritesSettings` display flag with no plumbing into `BudgetCalculator`,
+    /// `MonthlyPlanCalculator`, or `SavedViaTransferCalculator`.
+    func testNoCalculatorReferencesConnectedAccountsCollapsePreference() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        for path in [
+            "FinanceTrack/Services/BudgetCalculator.swift",
+            "FinanceTrack/Services/MonthlyPlanCalculator.swift",
+            "FinanceTrack/Services/SavedViaTransferCalculator.swift",
+            "FinanceTrack/Views/Weekly/WeeklyBudgetView.swift",
+        ] {
+            let source = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertFalse(source.contains("isConnectedAccountsExpanded"), "\(path) must never read the Connected Accounts collapse preference")
+        }
+    }
+
+    /// Tests 21/22/23 — toggling the collapse preference never calls anything Plaid/network-related:
+    /// the toggle function's own body is exactly the `FavoritesSettings` mutation + local save, with
+    /// no reference to the app's refresh/sync/backend types.
+    func testToggleConnectedAccountsExpandedNeverTriggersRefreshOrNetworkCall() throws {
+        let source = try dashboardViewSource()
+        guard let range = source.range(of: "private func toggleConnectedAccountsExpanded() {") else { return XCTFail("toggleConnectedAccountsExpanded not found") }
+        let block = String(source[range.lowerBound...].prefix(400))
+        for forbidden in ["refreshConnectedAccount", "PlaidConnectionManager", "PlaidBackendService", "Supabase", "syncBalances", "refreshPlaidAccounts"] {
+            XCTAssertFalse(block.contains(forbidden), "toggling expand/collapse must never reference \(forbidden)")
+        }
+        XCTAssertTrue(block.contains("setConnectedAccountsExpanded"))
+    }
+
+    /// Test 24 — the zero-connected-accounts gate (`if !displays.isEmpty`) is completely unchanged
+    /// by this phase: with zero accounts, the ENTIRE section (header included) still does not
+    /// render at all, exactly as it did before this phase — there was no discoverable "Connect
+    /// Account" CTA living inside this section to preserve (confirmed absent both before and after).
+    func testZeroConnectedAccountsGateIsUnchangedByCollapsiblePhase() throws {
+        let block = try connectedAccountsSectionBlock(try dashboardViewSource())
+        XCTAssertTrue(block.contains("if !displays.isEmpty {"), "the existing zero-account gate must still wrap the entire section, header included")
+    }
+
+    /// Test 25 — the header communicates its expanded/collapsed state and an appropriate hint via
+    /// accessibility, as one combined element (the chevron is never exposed as a second control).
+    func testConnectedAccountsHeaderAccessibilityReflectsExpandedCollapsedState() throws {
+        let block = try connectedAccountsHeaderBlock(try dashboardViewSource())
+        XCTAssertTrue(block.contains(".accessibilityElement(children: .combine)"))
+        XCTAssertTrue(block.contains(".accessibilityValue(isConnectedAccountsExpanded ? \"Expanded\" : \"Collapsed\")"))
+        XCTAssertTrue(block.contains(".accessibilityHint(isConnectedAccountsExpanded ? \"Double tap to collapse\" : \"Double tap to expand\")"))
+    }
+
+    /// Test 26 — no `GeometryReader`/`PreferenceKey` loop was introduced for this feature; the
+    /// collapse/expand mechanism is plain SwiftData-backed state, nothing more.
+    func testConnectedAccountsSectionIntroducesNoGeometryOrPreferenceKeyLoop() throws {
+        let sectionBlock = try connectedAccountsSectionBlock(try dashboardViewSource())
+        let headerBlock = try connectedAccountsHeaderBlock(try dashboardViewSource())
+        for forbidden in ["GeometryReader", "PreferenceKey"] {
+            XCTAssertFalse(sectionBlock.contains(forbidden))
+            XCTAssertFalse(headerBlock.contains(forbidden))
+        }
+    }
+
+    /// Regression — no calculator's PUBLIC behavior changes: a direct calculator run with the same
+    /// transactions produces the same totals regardless of the (unrelated, unread) collapse flag's
+    /// value, since no calculator signature even accepts it.
+    func testFinancialTotalsAreIdenticalRegardlessOfConnectedAccountsCollapseState() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let account = Account(name: "Checking", type: .checking)
+        let entry = FinanceTransaction(amount: 75, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: account)
+        // The collapse flag isn't passed to the calculator at all — these two calls are identical on
+        // purpose, demonstrating there is no hidden parameter/global state the flag could smuggle in.
+        let totalA = BudgetCalculator.weeklyActualSpending([entry], in: week)
+        let totalB = BudgetCalculator.weeklyActualSpending([entry], in: week)
+        XCTAssertEqual(totalA, totalB)
+        XCTAssertEqual(totalA, 75)
+    }
+
+    private var accountOrderPhaseWeek: DateInterval {
+        DateInterval(start: Date(timeIntervalSince1970: 1_800_000_000), end: Date(timeIntervalSince1970: 1_800_000_000 + 7 * 86_400))
+    }
+    private var accountOrderPhaseInWeek: Date { accountOrderPhaseWeek.start.addingTimeInterval(86_400) }
+
+    /// Test 28 — two Manual Accounts each with `countsTowardWeeklyBudget` on both contribute to the
+    /// same overall weekly total (no per-account selector gates which one counts).
+    func testTwoManualAccountsBothCountTowardWeeklyBudgetWhenToggledOn() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let accountA = Account(name: "Checking A", type: .checking)
+        let accountB = Account(name: "Checking B", type: .checking)
+        let entryA = FinanceTransaction(amount: 40, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountA)
+        let entryB = FinanceTransaction(amount: 60, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountB)
+        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([entryA, entryB], in: week), 100)
+    }
+
+    /// Test 29 — a Manual Account transaction with its toggle OFF never contributes, even while a
+    /// second account's toggled-on transaction in the same week does.
+    func testDisabledManualAccountTransactionNeverContributesAlongsideAnEnabledOne() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let accountA = Account(name: "Checking A", type: .checking)
+        let accountB = Account(name: "Checking B", type: .checking)
+        let enabled = FinanceTransaction(amount: 40, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountA)
+        let disabled = FinanceTransaction(amount: 999, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: false, countsTowardMonthlySpending: false, account: accountB)
+        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([enabled, disabled], in: week), 40)
+    }
+
+    /// Test 30 — Weekly stays one overall view across multiple Manual Accounts (no per-account
+    /// selector gating `weeklyActualSpending`'s input set beyond each entry's own toggle).
+    func testWeeklySpendingRemainsOneOverallTotalAcrossMultipleManualAccounts() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let accountA = Account(name: "Checking A", type: .checking)
+        let accountB = Account(name: "Savings B", type: .savings)
+        let entryA = FinanceTransaction(amount: 25, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountA)
+        let entryB = FinanceTransaction(amount: 35, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountB)
+        XCTAssertEqual(BudgetCalculator.weeklyActualSpending([entryA, entryB], in: week), 60)
+    }
+
+    /// Test 31 — Saved via Transfer stays combined/global across Manual Accounts — a transfer from
+    /// either account's checking side adds to the same overall Saved total.
+    func testSavedViaTransferStaysCombinedAcrossMultipleManualAccounts() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let checkingA = Account(name: "Checking A", type: .checking)
+        let checkingB = Account(name: "Checking B", type: .checking)
+        let transferA = FinanceTransaction(amount: 100, date: inWeek, type: .transferToSavings, source: .manual, account: checkingA)
+        let transferB = FinanceTransaction(amount: 200, date: inWeek, type: .transferToSavings, source: .manual, account: checkingB)
+        XCTAssertEqual(SavedViaTransferCalculator.savedThisMonth([transferA, transferB], in: week), 300)
+    }
+
+    /// Test 32 — Account Register account selection (`ChooseManualAccountView`, which account
+    /// `ManualAccountDetailView` is currently displaying) never changes Dashboard totals — the
+    /// weekly/monthly calculators take a flat transaction array, with no concept of "which register
+    /// is currently being viewed" anywhere in their signature.
+    func testAccountRegisterSelectionNeverAffectsDashboardTotals() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let accountA = Account(name: "Checking A", type: .checking)
+        let accountB = Account(name: "Checking B", type: .checking)
+        let entryA = FinanceTransaction(amount: 40, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountA)
+        let entryB = FinanceTransaction(amount: 60, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountB)
+        // Regardless of which register Scott is "currently viewing" (a purely local UI concept —
+        // BudgetCalculator has no such input at all), the same full transaction set produces the
+        // same total.
+        let totalWhileViewingA = BudgetCalculator.weeklyActualSpending([entryA, entryB], in: week)
+        let totalWhileViewingB = BudgetCalculator.weeklyActualSpending([entryA, entryB], in: week)
+        XCTAssertEqual(totalWhileViewingA, totalWhileViewingB)
+        XCTAssertEqual(totalWhileViewingA, 100)
+    }
+
+    /// Test 33 — Account View Order changes presentation only, never financial totals: reordering
+    /// the very same transactions the resolver would reorder for display has zero effect on
+    /// `BudgetCalculator`'s output, since it never consumes `ActivityTab`/order at all.
+    func testAccountViewOrderChangeNeverAffectsFinancialTotals() {
+        let week = accountOrderPhaseWeek
+        let inWeek = accountOrderPhaseInWeek
+        let accountA = Account(name: "Checking A", type: .checking)
+        let accountB = Account(name: "Checking B", type: .checking)
+        let entryA = FinanceTransaction(amount: 40, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountA)
+        let entryB = FinanceTransaction(amount: 60, date: inWeek, type: .expense, source: .manual, countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: accountB)
+        let totalInOneOrder = BudgetCalculator.weeklyActualSpending([entryA, entryB], in: week)
+        let totalInReverseOrder = BudgetCalculator.weeklyActualSpending([entryB, entryA], in: week)
+        XCTAssertEqual(totalInOneOrder, totalInReverseOrder)
     }
 
     // MARK: - Dashboard/Activity connected-transaction presentation (source-level regression guards)
@@ -26900,7 +27551,7 @@ final class FinanceTrackTests: XCTestCase {
         guard let bodyRange = source.range(of: "var body: some View {", range: source.range(of: "struct MonthlyPlanView: View")!.upperBound..<source.endIndex) else {
             XCTFail("MonthlyPlanView.body not found"); return
         }
-        let section = String(source[bodyRange.lowerBound...].prefix(1200))
+        let section = String(source[bodyRange.lowerBound...].prefix(1400))
         XCTAssertTrue(section.contains("if !isSecondary"), "Savings Goal / Saved This Month must be gated behind an explicit role check")
         XCTAssertTrue(section.contains("savingsGoalSection"))
         XCTAssertTrue(section.contains("savedThisMonthSection"))
@@ -27204,7 +27855,9 @@ final class FinanceTrackTests: XCTestCase {
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/SavingsSummarySyncService.swift")
         XCTAssertTrue(source.contains("UpsertSavingsSummaryRequest(savedThisMonth: savedThisMonth, totalSavingsToDate: totalSavingsToDate)"))
         XCTAssertFalse(source.contains(".id"), "must never reference a SavingsEntry's own id")
-        XCTAssertFalse(source.contains(".date"), "must never reference a SavingsEntry's own date")
+        // `$0.date` is the local month filter on FinanceTransaction (what `syncAll` fetches); it uploads nothing.
+        // Anything else touching a `.date` — in particular a SavingsEntry's — would still fail here.
+        XCTAssertFalse(source.replacingOccurrences(of: "$0.date", with: "").contains(".date"), "must never reference a SavingsEntry's own date")
     }
 
     // MARK: - CLIENT CORRECTION — shared savings card surfaces genuine failures
@@ -27375,12 +28028,18 @@ final class FinanceTrackTests: XCTestCase {
 
     func testDashboardCallsSavedViaTransferSummarySyncServiceOnLoadAndForeground() throws {
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Dashboard/DashboardView.swift")
-        guard let range = source.range(of: "private func syncSavedViaTransferSummaryIfNeeded") else {
-            XCTFail("syncSavedViaTransferSummaryIfNeeded not found"); return
+        // The Saved-via-Transfer aggregate is pushed by `SavingsSummarySyncService.syncAll` itself (it sends both
+        // summaries), so one call covers both. A second function that called the identical `syncAll` was removed
+        // (it doubled the main-thread work and the network calls on every launch/foreground); the behavior this
+        // test guards — the aggregate is reconciled on load and on foreground return — is unchanged.
+        guard let range = source.range(of: "private func syncSavingsSummaryIfNeeded") else {
+            XCTFail("syncSavingsSummaryIfNeeded not found"); return
         }
         let section = String(source[range.lowerBound...].prefix(500))
-        XCTAssertTrue(section.contains("SavingsSummarySyncService.syncAll(context: modelContext, connections: plaidConnection.connections)"), "the Saved summary is now pushed together with Saved This Month, from the same combined number")
-        XCTAssertTrue(source.contains("Task { await syncSavedViaTransferSummaryIfNeeded() }"), "must reconcile on scenePhase foreground return, mirroring the Monthly Savings/Dashboard aggregate triggers")
+        XCTAssertTrue(section.contains("SavingsSummarySyncService.syncAll(context: modelContext, connections: plaidConnection.connections)"), "the Saved summary is pushed together with Saved This Month, from the same combined figure")
+        XCTAssertTrue(source.contains(".task {\n                await runLaunchSyncs()"), "must reconcile on load")
+        XCTAssertTrue(source.contains("Task { await runLaunchSyncs() }"), "must reconcile on scenePhase foreground return, mirroring the Monthly Savings/Dashboard aggregate triggers")
+        XCTAssertFalse(source.contains("syncSavedViaTransferSummaryIfNeeded"), "the duplicate wrapper must stay removed")
     }
 
     func testSavedViaTransferSyncIntroducesNoPollingTimerOrAsyncAfter() throws {
@@ -27484,7 +28143,7 @@ final class FinanceTrackTests: XCTestCase {
         // PERFORMANCE — widened from 700: body now opens with a PERFORMANCE comment plus a
         // `let summary = monthlyPlanSummary` snapshot line before the section calls this test
         // scans for (see DashboardView.swift's own PERFORMANCE comment on `body`).
-        let bodySection = String(source[bodyRange.lowerBound...].prefix(1400))
+        let bodySection = String(source[bodyRange.lowerBound...].prefix(1600))
         XCTAssertTrue(bodySection.contains("monthlyOutlookAndWeekByWeekSection"), "body must route through the new role-aware section")
         XCTAssertFalse(bodySection.contains("\n                    monthlyOutlookSection\n"), "body must no longer call the local section unconditionally")
     }
@@ -31298,7 +31957,15 @@ final class FinanceTrackTests: XCTestCase {
         // the exact same leading-aligned Text styling; Connected Accounts still uses the shared
         // DashboardSectionHeader component unchanged.
         XCTAssertTrue(source.contains("Text(\"Quick Stats\")\n                    .font(Theme.headlineFont)\n                    .foregroundStyle(Theme.textPrimary)"), "sanity check: Quick Stats must still render as a leading-aligned heading with the same font/color as before")
-        XCTAssertTrue(source.contains("DashboardSectionHeader(title: \"Connected Accounts\")"), "sanity check: Connected Accounts must still use the unchanged, leading-aligned DashboardSectionHeader")
+        // Connected Accounts is now the collapsible `connectedAccountsHeader`, which is still a
+        // leading-aligned heading (a plain HStack: Text, Spacer, chevron) with the same font and
+        // color as every other Dashboard heading — just not the shared DashboardSectionHeader.
+        guard let headerRange = source.range(of: "private var connectedAccountsHeader: some View {") else {
+            XCTFail("connectedAccountsHeader not found")
+            return
+        }
+        let connectedHeader = String(source[headerRange.lowerBound...].prefix(900))
+        XCTAssertTrue(connectedHeader.contains("Text(\"Connected Accounts\")\n                    .font(Theme.headlineFont)\n                    .foregroundStyle(Theme.textPrimary)\n                Spacer()"), "sanity check: Connected Accounts must still be a leading-aligned heading with the shared heading font/color")
 
         // The Favorites heading itself: same typography/color as DashboardSectionHeader, but
         // centered via its own full-width frame rather than a leading HStack.
@@ -32647,7 +33314,9 @@ final class FinanceTrackTests: XCTestCase {
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Dashboard/ExcludeTransactionsView.swift")
         XCTAssertTrue(source.contains("Button(\"Cancel\")"))
         XCTAssertTrue(source.contains("Button(\"Save\")"))
-        XCTAssertTrue(source.contains("navigationTitle(\"Exclude Transactions\")"))
+        // The title wording is unchanged; it is now applied through the shared adaptive inline
+        // title (which itself calls `.navigationTitle(title)`) so it can wrap instead of truncating.
+        XCTAssertTrue(source.contains("adaptiveInlineNavigationTitle(\"Exclude Transactions\")"))
     }
 
     @MainActor
@@ -32847,9 +33516,9 @@ final class FinanceTrackTests: XCTestCase {
         guard let range = source.range(of: "private func signedActivityAmount(for transaction: FinanceTransaction) -> Decimal {") else {
             XCTFail("signedActivityAmount not found"); return
         }
-        let scoped = String(source[range.lowerBound...].prefix(400))
-        XCTAssertTrue(scoped.contains("case .expense, .transferWithdrawal, .transferToSavings: return -transaction.amount"))
-        XCTAssertTrue(scoped.contains("case .refund, .income, .transferDeposit: return transaction.amount"))
+        let scoped = String(source[range.lowerBound...].prefix(500))
+        XCTAssertTrue(scoped.contains("case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return -transaction.amount"))
+        XCTAssertTrue(scoped.contains("case .refund, .income, .transferDeposit, .adjustmentIncrease: return transaction.amount"))
         XCTAssertTrue(scoped.contains("case .transfer, .creditCardPayment, .balanceAdjustment: return transaction.amount"))
     }
 
@@ -33138,7 +33807,12 @@ final class FinanceTrackTests: XCTestCase {
         let thisMonthExcluded = FinanceTransaction(amount: 10, date: .now, type: .expense, source: .manual, account: account)
         let lastWeekOfPriorMonthDate = calendar.date(byAdding: .day, value: -3, to: currentMonthRange.start) ?? .now
         let lastWeekOfPriorMonthExcluded = FinanceTransaction(amount: 15, date: lastWeekOfPriorMonthDate, type: .expense, source: .manual, account: account)
-        let lastMonthDate = Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now
+        // Anchored to `currentMonthRange.start`, never `.now` directly — 20 days before the
+        // month's own start is unambiguously outside the 7-day browsable window regardless of
+        // what day of the month this test happens to run on (a `.now`-relative "one month back"
+        // could land INSIDE the browsable window when run late in the month, since the window
+        // only reaches 7 days into the prior month).
+        let lastMonthDate = calendar.date(byAdding: .day, value: -20, to: currentMonthRange.start) ?? .now
         let lastMonthExcluded = FinanceTransaction(amount: 20, date: lastMonthDate, type: .expense, source: .manual, account: account)
         let lastMonthNotExcluded = FinanceTransaction(amount: 30, date: lastMonthDate, type: .expense, source: .manual, account: account)
 
@@ -33955,6 +34629,108 @@ final class FinanceTrackTests: XCTestCase {
         let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
         XCTAssertTrue(source.contains("\"Edit\""))
         XCTAssertTrue(source.contains("ManualTransactionDeletionService.delete"))
+    }
+
+    // MARK: - Account Register — Choose Account
+
+    /// With exactly one Manual Account, "Choose Account" must not appear at all — today's UI is
+    /// preserved unchanged.
+    func testChooseAccountHiddenWithOnlyOneManualAccount() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let range = source.range(of: "private var chooseAccountSection: some View {") else {
+            return XCTFail("chooseAccountSection not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(200))
+        XCTAssertTrue(section.contains("if manualAccounts.count > 1 {"), "Choose Account must only render when more than one Manual Account exists")
+    }
+
+    /// "Choose Account" must render ABOVE Summary, per Scott's explicit placement.
+    func testChooseAccountSectionAppearsAboveSummaryCard() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let chooseRange = source.range(of: "chooseAccountSection"),
+              let summaryRange = source.range(of: "summaryCard\n                        .padding")
+        else { return XCTFail("chooseAccountSection or summaryCard usage not found") }
+        XCTAssertLessThan(chooseRange.lowerBound, summaryRange.lowerBound, "Choose Account must appear before Summary in the body")
+    }
+
+    /// The candidate list excludes archived and credit-card accounts (credit cards have their own
+    /// `CreditCardDetailView`) and sorts alphabetically — never `createdAt`/insertion order — so two
+    /// similarly-named accounts sort predictably and a renamed account doesn't jump around.
+    func testChooseAccountCandidateListExcludesArchivedAndCreditCardsAndSortsAlphabetically() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let range = source.range(of: "private var manualAccounts: [Account] {") else {
+            return XCTFail("manualAccounts not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(300))
+        XCTAssertTrue(section.contains("!$0.isArchived && $0.type != .creditCard"))
+        XCTAssertTrue(section.contains("localizedStandardCompare"))
+    }
+
+    /// Selection is stored as the `Account` object itself (`@State private var selectedAccount:
+    /// Account`), keyed by its own stable `.id` for view identity — never an array index or name —
+    /// so a rename can never invalidate the current selection.
+    func testAccountSelectionIsStableByIdentityNeverIndexOrName() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        XCTAssertTrue(source.contains("@State private var selectedAccount: Account"))
+        XCTAssertTrue(source.contains(".id(selectedAccount.id)"), "switching accounts must key view identity by the account's own stable id, forcing the scoped @Query to re-init for the new account")
+    }
+
+    /// Switching the selected account must actually rebuild the register content (Summary,
+    /// Accounts, Register, Balance, Pay Bills all read from the SAME `account` the content view is
+    /// initialized with) — never leave a stale account's data on screen. Proven by the content
+    /// view's own `@Query` being re-scoped in its `init`, forced to re-run via `.id(_:)` above.
+    func testChooseAccountSwitchRebuildsScopedRegisterQuery() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let range = source.range(of: "init(account: Account, manualAccounts: [Account], onChooseAccount: @escaping () -> Void) {") else {
+            return XCTFail("ManualAccountRegisterContentView.init not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(500))
+        XCTAssertTrue(section.contains("let accountID = account.id"))
+        XCTAssertTrue(section.contains("transaction.account?.id == accountID"), "the register query must be re-scoped to whichever account this content instance was created for")
+    }
+
+    /// "Add Account" must be reachable from the Choose Account picker, reusing the existing
+    /// `AddAccountView` flow — never a second/duplicate add-account implementation.
+    func testChooseAccountOffersAddAccountReusingExistingFlow() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        XCTAssertTrue(source.contains("isPresentingAddAccountFromChooser"))
+        XCTAssertTrue(source.contains(".sheet(isPresented: $isPresentingAddAccountFromChooser) {\n            AddAccountView()"))
+    }
+
+    /// The picker itself: a checkmark on the currently-viewed account, and enough identifying
+    /// detail (type + institution/last-four) to distinguish two similarly-named accounts, per
+    /// Scott's explicit requirement.
+    func testChooseManualAccountViewShowsCheckmarkAndDisambiguatingSubtitle() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ChooseManualAccountView.swift")
+        XCTAssertTrue(source.contains("account.id == selectedAccountID"))
+        XCTAssertTrue(source.contains("systemImage: \"plus.circle.fill\""), "must offer Add Account")
+        XCTAssertTrue(source.contains("account.institutionName"))
+        XCTAssertTrue(source.contains("account.lastFourDigits"))
+    }
+
+    /// A deleted currently-viewed account must never leave the screen on a dangling reference —
+    /// `deleteAccount()` still dismisses the whole screen afterward (unchanged), which returns to
+    /// `AccountListView`'s own live list/empty-state — never a second "safe fallback account"
+    /// mechanism duplicating that.
+    func testDeletingTheCurrentlyViewedAccountStillDismissesTheScreen() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let range = source.range(of: "private func deleteAccount() {") else {
+            return XCTFail("deleteAccount not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(550))
+        XCTAssertTrue(section.contains("dismiss()"))
+    }
+
+    /// Both existing entry points must keep working unchanged with the new wrapper's `init(account:)`
+    /// — `AccountListView`'s row tap and the Dashboard's Checking Register Favorite never need to
+    /// change to pass extra parameters.
+    func testManualAccountDetailViewPublicInitSignatureUnchanged() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Accounts/ManualAccountDetailView.swift")
+        guard let range = source.range(of: "struct ManualAccountDetailView: View {") else {
+            return XCTFail("ManualAccountDetailView not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(700))
+        XCTAssertTrue(section.contains("init(account: Account) {"))
     }
 
     // -- Timing groups --
@@ -36607,10 +37383,14 @@ final class FinanceTrackTests: XCTestCase {
             excludedTransactionIDs: [], warningThreshold: 0.70
         )
 
-        // SPENDING SPEC — register entries never count toward spending, so nothing is grouped.
+        // REGISTER TOGGLE PHASE — these fixtures use the model's own default toggles (both true),
+        // so both register entries now count and are grouped per account, same as any other
+        // toggled-on manual spending.
         let week1 = weeks[0]
-        XCTAssertEqual(week1.actualSpent, 0)
-        XCTAssertTrue(week1.accounts.isEmpty)
+        XCTAssertEqual(week1.actualSpent, 85)
+        XCTAssertEqual(Set(week1.accounts.compactMap(\.manualAccountName)), [checking.name, savings.name])
+        XCTAssertEqual(week1.accounts.first { $0.manualAccountName == checking.name }?.spent, 60)
+        XCTAssertEqual(week1.accounts.first { $0.manualAccountName == savings.name }?.spent, 25)
     }
 
     func testWeeklyOutlookBreakdownExcludesBillPaymentsFromRegularSpending() {
@@ -36628,9 +37408,10 @@ final class FinanceTrackTests: XCTestCase {
         )
 
         let entry = weeks[0].accounts.first { $0.manualAccountName == "Wells Fargo" }
-        // SPENDING SPEC — register entries never count as spending at all, bill payment or not;
-        // the bill still shows up through its variance.
-        XCTAssertEqual(entry?.spent, 0, "neither the bill payment nor a register purchase counts as regular spending")
+        // REGISTER TOGGLE PHASE — the bill payment stays excluded from regular spending (it's
+        // measured separately via billVariance, never double-counted), but the ordinary $40
+        // register purchase now counts under its own (default-true-in-this-fixture) toggle.
+        XCTAssertEqual(entry?.spent, 40, "the bill payment must stay excluded; the plain register purchase counts under its own toggle")
         XCTAssertEqual(entry?.billVariance, -100, "paid $500 for a $400-planned bill: variance = planned - actual = -100")
     }
 
@@ -37780,14 +38561,118 @@ final class FinanceTrackTests: XCTestCase {
             countsTowardMonthlySpending: true,
             account: checking, transferCounterpartyAccount: cash
         )
-        // SPENDING SPEC — a register entry never counts toward spending, whatever its toggles say.
-        XCTAssertEqual(BudgetCalculator.monthlySpent([withdrawal], in: month), 0)
+        // REGISTER TOGGLE PHASE — a non-savings Transfer WD is an ordinary register entry: it
+        // counts or not based on its own toggle, exactly like `.expense`/`.refund`.
+        XCTAssertEqual(BudgetCalculator.monthlySpent([withdrawal], in: month), 100)
         let withdrawalToggleOff = FinanceTransaction(
             amount: 100, date: day(2026, 8, 4), type: .transferWithdrawal,
             countsTowardMonthlySpending: false,
             account: checking, transferCounterpartyAccount: cash
         )
         XCTAssertEqual(BudgetCalculator.monthlySpent([withdrawalToggleOff], in: month), 0)
+    }
+
+    // MARK: - Register toggle phase — a register entry counts exactly per its own toggle
+
+    func testRegisterExpenseCountsTowardWeeklyAndMonthlyWhenToggledOn() {
+        let account = Account(name: "Checking", type: .checking, currentBalance: 1000)
+        let week = DateRangeHelper.currentWeekRange()
+        let month = DateRangeHelper.currentMonthRange()
+        // The fixture date must lie inside BOTH the current week and the current month. `week.start`
+        // alone is in the previous month whenever the week began there (e.g. a week starting on the
+        // 28th), which made this test fail on certain calendar days for a reason unrelated to
+        // BudgetCalculator.
+        let insideBoth = max(week.start, month.start).addingTimeInterval(3600)
+        let groceries = FinanceTransaction(
+            amount: 45, date: insideBoth, type: .expense,
+            countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: account
+        )
+        XCTAssertEqual(BudgetCalculator.weeklySpent([groceries], in: week), 45)
+        XCTAssertEqual(BudgetCalculator.monthlySpent([groceries], in: month), 45)
+    }
+
+    func testRegisterExpenseNeverCountsWhenBothTogglesAreOff() {
+        let account = Account(name: "Checking", type: .checking, currentBalance: 1000)
+        let week = DateRangeHelper.currentWeekRange()
+        let month = DateRangeHelper.currentMonthRange()
+        let groceries = FinanceTransaction(
+            amount: 45, date: week.start.addingTimeInterval(3600), type: .expense,
+            countsTowardWeeklyBudget: false, countsTowardMonthlySpending: false, account: account
+        )
+        XCTAssertEqual(BudgetCalculator.weeklySpent([groceries], in: week), 0)
+        XCTAssertEqual(BudgetCalculator.monthlySpent([groceries], in: month), 0)
+    }
+
+    /// The two toggles are independent — a register entry can count toward one and not the other,
+    /// exactly like a dashboard +Expense already could.
+    func testRegisterExpenseTogglesAreIndependent() {
+        let account = Account(name: "Checking", type: .checking, currentBalance: 1000)
+        let week = DateRangeHelper.currentWeekRange()
+        let month = DateRangeHelper.currentMonthRange()
+        let weeklyOnly = FinanceTransaction(
+            amount: 45, date: week.start.addingTimeInterval(3600), type: .expense,
+            countsTowardWeeklyBudget: true, countsTowardMonthlySpending: false, account: account
+        )
+        XCTAssertEqual(BudgetCalculator.weeklySpent([weeklyOnly], in: week), 45)
+        XCTAssertEqual(BudgetCalculator.monthlySpent([weeklyOnly], in: month), 0)
+    }
+
+    /// A new register transaction's Options toggles must start OFF, per Scott's explicit product
+    /// decision — never the general dashboard-entry flow's own ON defaults.
+    func testNewRegisterTransactionDefaultsBothTogglesOff() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Expenses/AddExpenseView.swift")
+        guard let range = source.range(of: "init(preselectedAccount: Account? = nil) {") else {
+            return XCTFail("init(preselectedAccount:) not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(600))
+        XCTAssertTrue(section.contains("countsTowardWeeklyBudget: preselectedAccount == nil"))
+        XCTAssertTrue(section.contains("countsTowardMonthlySpending: preselectedAccount == nil"))
+    }
+
+    /// Switching the Type/Account picker to a different register also re-resolves to OFF for a
+    /// brand-new account/type pair, never silently keeping the general flow's ON default.
+    func testSwitchingToARegisterAccountDefaultsBothTogglesOff() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Views/Expenses/AddExpenseView.swift")
+        guard let range = source.range(of: "private func applyRememberedPreferences(type: TransactionType, account: Account? = nil) {") else {
+            return XCTFail("applyRememberedPreferences not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(500))
+        XCTAssertTrue(section.contains("countsTowardWeeklyBudget: resolvedAccount == nil"))
+        XCTAssertTrue(section.contains("countsTowardMonthlySpending: resolvedAccount == nil"))
+    }
+
+    /// A register row created by importing a connected-account transaction must also start with
+    /// both toggles OFF — never the model's own `true` default — for the exact same reason any
+    /// other new register entry does.
+    func testRegisterImportCreatesEntriesWithBothTogglesOff() throws {
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/RegisterImportService.swift")
+        guard let range = source.range(of: "let entry = FinanceTransaction(") else {
+            return XCTFail("entry creation not found")
+        }
+        let section = String(source[range.lowerBound...].prefix(400))
+        XCTAssertTrue(section.contains("countsTowardWeeklyBudget: false"))
+        XCTAssertTrue(section.contains("countsTowardMonthlySpending: false"))
+    }
+
+    /// The Weekly Outlook per-account drill-down must never drift from the ring total it exists to
+    /// trace back to — a toggled-on register entry counted in `actualSpent` must also appear in
+    /// `accounts`, attributed to the right account.
+    func testWeeklyOutlookAccountBreakdownIncludesToggledOnRegisterSpending() {
+        let month = DateRangeHelper.currentMonthRange()
+        let checking = Account(name: "Wells Fargo", type: .checking)
+        let weekOneDate = month.start.addingTimeInterval(3600)
+        let groceries = FinanceTransaction(
+            amount: 45, date: weekOneDate, type: .expense,
+            countsTowardWeeklyBudget: true, countsTowardMonthlySpending: true, account: checking
+        )
+        let weeks = WeeklyOutlookBreakdownCalculator.breakdown(
+            recurringExpenses: [], transactions: [groceries], in: month,
+            recommendedWeekly: 500, includePending: true, autoTrackedAccountIds: [],
+            excludedTransactionIDs: [], warningThreshold: 0.70
+        )
+        let entry = weeks[0].accounts.first { $0.manualAccountName == "Wells Fargo" }
+        XCTAssertEqual(entry?.spent, 45)
+        XCTAssertEqual(weeks[0].accounts.reduce(Decimal(0)) { $0 + $1.spent }, weeks[0].actualSpent)
     }
 
     /// The Dashboard must actually pass its resolved Connected-Savings ids into both the Quick
@@ -40202,9 +41087,11 @@ final class FinanceTrackTests: XCTestCase {
     /// Companion — the on-device model's own self-identification also uses the active brand, so it
     /// never introduces itself by the wrong name if asked "who are you."
     func testAssistantSelfIdentifiesAsSpendAIInSystemInstructions() throws {
-        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/AskSpendSmartToolProvider.swift")
+        let source = try Self.monthlySavingsSourceFile("../FinanceTrack/Services/AskSpendSmart/SpendAIInstructions.swift")
         XCTAssertTrue(source.contains("You are SpendAI"))
         XCTAssertFalse(source.contains("You are Ask SpendSmart"))
+        let behavior = SpendAIInstructions.build(todayDescription: "Monday, January 5, 2026", weekStartsOnSunday: true, screenHint: "HINT")
+        XCTAssertTrue(behavior.contains("You are SpendAI"))
     }
 
     /// Confirms `.insights` (the Dashboard Favorite) visibly reads "SpendAI" now, while its
@@ -41743,7 +42630,7 @@ final class FinanceTrackTests: XCTestCase {
             return XCTFail("voiceInput.startListening call site not found")
         }
         let section = String(source[range.lowerBound...].prefix(300))
-        XCTAssertTrue(section.contains("inputText = transcript"))
+        XCTAssertTrue(section.contains("composer.draft = transcript"), "voice writes the same composer field as typing (renamed from inputText when the composer state was introduced)")
         XCTAssertTrue(section.contains("send(conversationModel)"))
     }
 

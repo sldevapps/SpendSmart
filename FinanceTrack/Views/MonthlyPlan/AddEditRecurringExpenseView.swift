@@ -11,6 +11,10 @@ struct AddEditRecurringExpenseView: View {
     @Query(sort: \Account.createdAt) private var accounts: [Account]
 
     private let editingExpense: RecurringExpense?
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account's plan a NEWLY created bill belongs
+    /// to. Deliberately separate from `paymentAccount` below (see `RecurringExpense.planAccount`'s
+    /// own header) — never used to reassign an already-existing `editingExpense`'s plan.
+    private let planAccount: Account?
 
     @State private var name: String
     @State private var amount: Decimal?
@@ -30,8 +34,9 @@ struct AddEditRecurringExpenseView: View {
     @State private var autosaveStatus: AutosaveStatus = .idle
     @State private var isPresentingDiscardConfirmation = false
 
-    init(recurringExpense: RecurringExpense? = nil) {
+    init(recurringExpense: RecurringExpense? = nil, planAccount: Account? = nil) {
         self.editingExpense = recurringExpense
+        self.planAccount = planAccount
         _name = State(initialValue: recurringExpense?.name ?? "")
         _amount = State(initialValue: recurringExpense?.amount)
         _category = State(initialValue: recurringExpense?.category)
@@ -326,7 +331,8 @@ struct AddEditRecurringExpenseView: View {
             paymentAccount: paymentAccount,
             isEssential: isEssential,
             note: note,
-            modelContext: modelContext
+            modelContext: modelContext,
+            planAccount: planAccount
         )
         if editingExpense == nil { createdExpense = record }
         autosaveStatus = .saved

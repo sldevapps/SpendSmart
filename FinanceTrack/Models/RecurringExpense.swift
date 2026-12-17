@@ -42,6 +42,17 @@ final class RecurringExpense {
     @Relationship(deleteRule: .nullify, inverse: \FinanceTransaction.linkedRecurringExpense)
     var billPayments: [FinanceTransaction]? = []
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account's Monthly Plan this bill belongs to.
+    /// Deliberately a SEPARATE field from `paymentAccount` above, never a repurposing of it —
+    /// `paymentAccount` means "which account this bill is usually paid FROM" (a Pay Bills
+    /// convenience hint), while `planAccount` means "which account's Monthly Plan owns this bill,"
+    /// an entirely different concept; the two may even point at different accounts (e.g. a bill
+    /// planned under Checking's Monthly Plan but usually paid from a shared account). Optional,
+    /// unidirectional, no relationship change to `Account` itself — same pattern `paymentAccount`
+    /// already established. `nil` only for a row that predates this phase and hasn't yet been
+    /// backfilled (see `MonthlyPlanAccountMigrationService`).
+    var planAccount: Account?
+
     init(
         id: UUID = UUID(),
         name: String,
@@ -57,7 +68,8 @@ final class RecurringExpense {
         note: String = "",
         createdAt: Date = .now,
         updatedAt: Date = .now,
-        ownerUserID: UUID? = nil
+        ownerUserID: UUID? = nil,
+        planAccount: Account? = nil
     ) {
         self.id = id
         self.name = name
@@ -74,5 +86,6 @@ final class RecurringExpense {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.ownerUserID = ownerUserID
+        self.planAccount = planAccount
     }
 }

@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import SwiftUI
 
 /// THE ONE canonical "SpendAI" wordmark component — renders Scott's supplied multicolor
@@ -27,3 +29,4 @@ struct SpendAIWordmark: View {
         .padding()
         .background(Theme.backgroundGradient)
 }
+#endif

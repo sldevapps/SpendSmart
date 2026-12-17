@@ -7,6 +7,9 @@ struct WeeklyBudgetView: View {
     @Query private var incomeSources: [IncomeSource]
     @Query private var recurringExpenses: [RecurringExpense]
     @Query private var monthlyPlanSettingsList: [MonthlyPlanSettings]
+    /// ACCOUNT VIEW ORDER PHASE — same deterministic sort `DashboardView` uses for the analogous
+    /// query, so both screens agree on which row is canonical if more than one ever existed.
+    @Query(sort: \FavoritesSettings.id) private var favoritesSettingsList: [FavoritesSettings]
 
     @Environment(PrivacyModeManager.self) private var privacyMode
     @Environment(\.modelContext) private var modelContext
@@ -187,9 +190,15 @@ struct WeeklyBudgetView: View {
 
     /// Every connected-account tab actually represented by this week's transactions — reuses
     /// `ActivityTabPresenter` rather than re-deriving the same account list a second way.
+    ///
+    /// ACCOUNT VIEW ORDER PHASE — presented in Scott's preferred order when he's set one (same
+    /// resolver, same preference `DashboardView`'s Recent Activity reads); presentation only, never
+    /// affects which transactions this week's totals include.
     private var connectedAccountTabs: [ActivityTab] {
-        ActivityTabPresenter.tabs(transactions: transactionsThisWeek, connections: plaidConnection.connections)
+        let tabs = ActivityTabPresenter.tabs(transactions: transactionsThisWeek, connections: plaidConnection.connections)
             .filter { if case .connectedAccount = $0 { return true }; return false }
+        let preferredKeys = favoritesSettingsList.first?.orderedAccountKeys ?? []
+        return AccountViewOrderResolver.ordered(tabs, preferredKeys: preferredKeys, key: \.id)
     }
 
     /// The connected account Account Pending/Account All currently show — the user's explicit
@@ -264,9 +273,11 @@ struct WeeklyBudgetView: View {
             .sheet(isPresented: $isPresentingEditLimit) {
                 WeeklyLimitEditView(limit: weeklyLimit)
             }
+#if DEBUG
             .sheet(isPresented: $isPresentingAskSpendSmart) {
                 AskSpendSmartView(screenContext: .weekly)
             }
+#endif
             .task(id: secondaryDashboardSummaryLoadKey) {
                 await loadDashboardSummaryIfNeeded()
             }
@@ -295,9 +306,12 @@ struct WeeklyBudgetView: View {
             // glyph while staying a compact header control. Uses the ONE shared
             // `SpendAILauncherControl` (never a per-screen duplicate) — see that component's own
             // header. The existing Info control immediately below is untouched.
-            SpendAILauncherControl(glyphSize: 32) {
-                isPresentingAskSpendSmart = true
-            }
+#if DEBUG
+                SpendAILauncherControl(glyphSize: 32) {
+                    isPresentingAskSpendSmart = true
+                }
+            
+#endif
             InfoButton(title: "About Weekly Budget", explanation: Self.infoExplanation)
                 .padding(.top, 6)
         }

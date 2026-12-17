@@ -75,6 +75,78 @@ struct TransactionRow: View {
         return parts
     }
 
+    // MARK: - Name + badges (adaptive)
+
+    private var hasAccessoryBadges: Bool {
+        transaction.isPending
+            || (showsExcludedFromReportsIcon && transaction.isExcludedFromReports)
+            || showsTypeBadge
+    }
+
+    private var nameLabel: some View {
+        Text(transaction.displayName)
+            .font(Theme.bodyFont)
+            .foregroundStyle(Theme.textPrimary)
+    }
+
+    @ViewBuilder
+    private var accessoryBadges: some View {
+        if transaction.isPending {
+            Text("Pending")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.statusWarning)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Theme.statusWarning.opacity(0.15)))
+                // The badge must never wrap letter by letter ("Pendi / ng").
+                .lineLimit(1)
+        }
+
+        if showsExcludedFromReportsIcon && transaction.isExcludedFromReports {
+            Image(systemName: "eye.slash.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
+        }
+
+        if showsTypeBadge {
+            Text(transaction.type.label)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(typeBadgeColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(typeBadgeColor.opacity(0.15)))
+                .lineLimit(1)
+        }
+    }
+
+    /// RESPONSIVE UI — on a wide row the name sits on one line with its badges beside it, exactly as
+    /// before. When the full name plus badges cannot fit that way (the common case on a 375pt phone,
+    /// where the icon, amount, badges and menu button leave the text column only ~80pt), the badges
+    /// move beneath the name — wrapping among themselves if they must — and the name may use two
+    /// lines. Previously the name was squeezed to "Bl…" next to an "E…" badge. `ViewThatFits`
+    /// decides purely from the width actually offered; there is no device check and no measurement
+    /// feedback.
+    private var nameAndBadges: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                nameLabel.lineLimit(1)
+                accessoryBadges
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                // A single long word ("Paycheck") wider than this narrow column would otherwise be
+                // split mid-word ("Paychec / k"). Allow a modest shrink so it stays whole; the name
+                // still wraps at spaces and truncates with an ellipsis only as a last resort.
+                nameLabel.lineLimit(2).minimumScaleFactor(0.8)
+                if hasAccessoryBadges {
+                    WrappingHStack(spacing: 6, lineSpacing: 3) {
+                        accessoryBadges
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         HStack(spacing: Theme.Spacing.sm) {
             if showsCategoryIcon {
@@ -86,37 +158,7 @@ struct TransactionRow: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(transaction.displayName)
-                        .font(Theme.bodyFont)
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-
-                    if transaction.isPending {
-                        Text("Pending")
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .foregroundStyle(Theme.statusWarning)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Theme.statusWarning.opacity(0.15)))
-                    }
-
-                    if showsExcludedFromReportsIcon && transaction.isExcludedFromReports {
-                        Image(systemName: "eye.slash.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-
-                    if showsTypeBadge {
-                        Text(transaction.type.label)
-                            .font(.system(size: 9, weight: .bold, design: .rounded))
-                            .foregroundStyle(typeBadgeColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(typeBadgeColor.opacity(0.15)))
-                            .lineLimit(1)
-                    }
-                }
+                nameAndBadges
 
                 Text(subtitleParts.joined(separator: " \u{00B7} "))
                     .font(Theme.captionFont)

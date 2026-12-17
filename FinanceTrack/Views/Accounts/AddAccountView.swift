@@ -122,8 +122,7 @@ struct AddAccountView: View {
             .background(Theme.backgroundGradient.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .dismissKeyboardOnBackgroundTap()
-            .navigationTitle(isEditing ? "Edit Account Register" : "Add Account Register")
-            .navigationBarTitleDisplayMode(.inline)
+            .adaptiveInlineNavigationTitle(isEditing ? "Edit Account Register" : "Add Account Register")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -183,12 +182,7 @@ struct AddAccountView: View {
                     Text("Type")
                         .font(Theme.captionFont)
                         .foregroundStyle(Theme.textTertiary)
-                    Picker("Type", selection: $type) {
-                        ForEach(AccountType.allCases) { candidateType in
-                            Text(candidateType.label).tag(candidateType)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    AccountTypeSelector(selection: $type)
                 }
 
                 labeledField(title: "Institution (optional)") {
@@ -396,6 +390,13 @@ struct AddAccountView: View {
             )
             modelContext.insert(account)
             createdAccount = account
+            // PER-ACCOUNT MONTHLY PLAN PHASE — a new Manual Account gets its own clean/default
+            // Monthly Plan immediately, never a clone of any other account's income/bills/goal.
+            // Credit cards don't get one — Monthly Plan is a Manual Account (checking/savings/cash/
+            // other) concept only, same scope `ManualAccountDetailView`'s own Choose Account uses.
+            if type != .creditCard {
+                modelContext.insert(MonthlyPlanSettings(account: account))
+            }
         }
         autosaveStatus = .saved
         return true

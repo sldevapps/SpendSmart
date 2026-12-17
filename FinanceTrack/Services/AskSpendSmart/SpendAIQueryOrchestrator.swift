@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// GENERALIZED ORCHESTRATOR PHASE — the injectable seam between "how a plan gets produced"/"how a
@@ -43,8 +45,32 @@ enum SpendAIQueryOrchestrator {
         now: Date,
         followUp: SpendAIFollowUpContext?,
         planner: any SpendAIQueryPlanning,
-        wording: any SpendAIWordingGenerating
+        wording: any SpendAIWordingGenerating,
+        sharedAggregates: (any SpendAISharedAggregateProviding)? = nil
     ) async throws -> Outcome {
+        // SHARED HOUSEHOLD TOTALS — only the aggregates already shared with this user, via the
+        // existing authorized read path. Never the Primary's records.
+        if SpendAISharedQuestion.isSharedSavingsQuestion(TransactionQueryEngine.normalize(question)) {
+            let loaded = await sharedAggregates?.load()
+            return Outcome(answer: SpendAISharedQuestion.format(loaded), followUp: followUp)
+        }
+
+        // RECORD QUESTIONS FIRST — a check, a payee, a register lookup or a bill classification is
+        // interpreted from the user's OWN data (never a keyword list) before the older keyword chain
+        // can mistake it for a balance question. It only claims a question on a strong signal; a
+        // period it cannot resolve is asked about, never silently widened to all time.
+        switch SpendAIRecordQueryParser.parse(
+            question: question, entities: context.recordEntities(), followUp: followUp, now: now,
+            weekStartsOnSunday: context.weekStartsOnSundayPreference
+        ) {
+        case .plan(let plan):
+            return execute(plan, context: context)
+        case .clarify(let message):
+            return Outcome(answer: message, followUp: followUp)
+        case .notARecordQuestion:
+            break
+        }
+
         // 0. A question with several distinct asks is answered part by part, each through the same
         // deterministic path, and the answers are put together in the order asked.
         if let plans = AskSpendSmartFallbackRouter.routeMultiple(question, now: now, weekStartsOnSunday: context.weekStartsOnSundayPreference), plans.count >= 2 {
@@ -57,7 +83,7 @@ enum SpendAIQueryOrchestrator {
 
         // 1. High-confidence local classification FIRST (Phase D's own preferred order) — fast,
         // free, and doesn't depend on the model's own tool-selection/planning judgment at all.
-        if let plan = AskSpendSmartFallbackRouter.routeGeneralized(question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference) {
+        if let plan = AskSpendSmartFallbackRouter.routeGeneralized(question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference, screenContext: context.screenContext) {
             return execute(plan, context: context)
         }
 
@@ -71,9 +97,63 @@ enum SpendAIQueryOrchestrator {
             return Outcome(answer: reply, followUp: followUp)
         }
         return execute(
-            deterministicallyDated(plan, question: question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference),
+            deterministicallyDated(
+                upgradingToRecords(reconcilingStaleTopic(plan, question: question, followUp: followUp), context: context),
+                question: question, now: now, followUp: followUp, weekStartsOnSunday: context.weekStartsOnSundayPreference
+            ),
             context: context
         )
+    }
+
+    /// A model plan that searches `.transactions` for a text the user's REGISTER also contains would
+    /// otherwise only look at connected accounts and report "none". When the text matches a register
+    /// payee, search everything through the shared engine instead.
+    private static func upgradingToRecords(_ plan: SpendAIQueryPlan, context: AskSpendSmartToolContext) -> SpendAIQueryPlan {
+        guard plan.domain == .transactions, let text = plan.merchantFilter?.trimmingCharacters(in: .whitespaces), !text.isEmpty,
+              plan.accountFilter == nil || plan.accountFilter?.isEmpty == true,
+              context.recordEntities().registerPayees.contains(where: { TransactionQueryEngine.textMatches([$0], needle: text) })
+        else { return plan }
+        var query = TransactionQuery()
+        query.text = text
+        query.dateRange = plan.dateRange
+        query.categoryName = plan.categoryFilter
+        query.exactAmount = plan.exactAmount
+        switch plan.direction {
+        case .any: break
+        case .depositsOnly: query.direction = .moneyIn
+        case .spendingOnly: query.direction = .moneyOut
+        }
+        let focus: SpendAIRecordRequest.Focus
+        switch plan.operation {
+        case .count: focus = .count
+        case .total, .both: focus = .total
+        case .largest: focus = .largest
+        case .smallest: focus = .smallest
+        case .list, .all, .search: focus = .list
+        default: focus = .summary
+        }
+        let request = SpendAIRecordRequest(query: query, focus: focus, subject: text, rangeLabel: plan.dateRangeLabel)
+        return SpendAIRecordQueryParser.plan(for: request)
+    }
+
+    /// Apple's planner is shown the previous topic as OPTIONAL context. If its plan simply repeats that
+    /// topic for a question that does not refer back to it ("it", "one", "those"…), the plan inherited
+    /// rather than interpreted — so the question itself is looked up instead, and the old topic is
+    /// never re-answered.
+    private static func reconcilingStaleTopic(_ plan: SpendAIQueryPlan, question: String, followUp: SpendAIFollowUpContext?) -> SpendAIQueryPlan {
+        guard let followUp,
+              plan.domain == .appFeatureInformation, followUp.domain == .appFeatureInformation,
+              let prior = followUp.featureTopic, let proposed = plan.featureTopic,
+              !AskSpendSmartFallbackRouter.isContextDependent(question),
+              case .found(let priorEntry) = SpendAIAppKnowledgeCatalog.lookup(prior, includeDebugOnly: false),
+              case .found(let proposedEntry) = SpendAIAppKnowledgeCatalog.lookup(proposed, includeDebugOnly: false),
+              priorEntry.id == proposedEntry.id
+        else { return plan }
+        // Same feature as before. That is only legitimate if the question itself mentions it.
+        if case .found(let own) = SpendAIAppKnowledgeCatalog.lookup(question, includeDebugOnly: false), own.id == priorEntry.id { return plan }
+        var corrected = plan
+        corrected.featureTopic = question
+        return corrected
     }
 
     /// The model only classifies. Where the question's own wording resolves to a date range, that
@@ -85,7 +165,7 @@ enum SpendAIQueryOrchestrator {
         followUp: SpendAIFollowUpContext?,
         weekStartsOnSunday: Bool
     ) -> SpendAIQueryPlan {
-        guard plan.domain == .transactions || plan.domain == .categories else { return plan }
+        guard plan.domain == .transactions || plan.domain == .categories || plan.domain == .records else { return plan }
         let (range, label) = SpendAIDateRangeResolver.resolve(
             question.lowercased(), now: now, calendar: .current, weekStartsOnSunday: weekStartsOnSunday, priorRange: followUp?.dateRange
         )
@@ -93,6 +173,12 @@ enum SpendAIQueryOrchestrator {
         var dated = plan
         dated.dateRange = range
         dated.dateRangeLabel = label
+        if var record = dated.record {
+            record.query.dateRange = range
+            record.rangeLabel = label
+            record.rangeWasAssumed = false
+            dated.record = record
+        }
         return dated
     }
 
@@ -104,7 +190,23 @@ enum SpendAIQueryOrchestrator {
         // THE REGISTRY EXECUTES HERE — before any wording call, for every recognized domain,
         // unconditionally. This line is what Phase H's guarantee actually is, in code.
         let result = SpendAIDataRegistry.execute(plan, using: context)
-        let newFollowUp = SpendAIFollowUpContext(domain: plan.domain, dateRange: plan.dateRange, dateRangeLabel: plan.dateRangeLabel)
+        #if DEBUG
+        // DEBUG-only diagnostic trace: which plan ran and how big the result was. Never compiled into
+        // Release, and never prints amounts or payee names.
+        if case .records(let answer) = result {
+            let q = answer.request.query
+            print("[SpendAI] records focus=\(answer.request.focus.rawValue) source=\(q.source.rawValue) classified=\(!q.billTimings.isEmpty) text=\(q.text != nil) check=\(q.checksOnly || q.checkNumber != nil) matches=\(answer.aggregate.count) range=\(answer.request.rangeLabel)")
+        } else {
+            print("[SpendAI] domain=\(plan.domain.rawValue) operation=\(plan.operation.rawValue) range=\(plan.dateRangeLabel)")
+        }
+        #endif
+        let newFollowUp = SpendAIFollowUpContext(
+            domain: plan.domain, dateRange: plan.dateRange, dateRangeLabel: plan.dateRangeLabel,
+            operation: plan.operation, accountFilter: plan.accountFilter, merchantFilter: plan.merchantFilter,
+            categoryFilter: plan.categoryFilter, pendingFilter: plan.pendingFilter, direction: plan.direction,
+            featureTopic: plan.featureTopic, appKnowledgeIntent: plan.appKnowledgeIntent,
+            record: plan.record
+        )
 
         // FINANCIAL DATA CORRECTNESS PHASE — root-caused Scott's reported "You've spent $720.76
         // this week, which is within your $500.00 limit. You still have $1,220.76 left." bug to
@@ -124,3 +226,4 @@ enum SpendAIQueryOrchestrator {
         return Outcome(answer: SpendAIResultFormatter.format(result), followUp: newFollowUp)
     }
 }
+#endif

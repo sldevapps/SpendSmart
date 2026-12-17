@@ -399,6 +399,11 @@ private struct RootView: View {
     @Query private var settingsList: [BudgetSettings]
     @Query private var categories: [Category]
     @Query private var monthlyPlanSettingsList: [MonthlyPlanSettings]
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — read only for the one-time legacy backfill and the
+    /// per-account settings-row guarantee (see `bootstrapDefaultMonthlyPlanSettingsIfNeeded`).
+    @Query private var allAccounts: [Account]
+    @Query private var allIncomeSources: [IncomeSource]
+    @Query private var allRecurringExpenses: [RecurringExpense]
     /// ONBOARDING (2026-08-18) — sorted deterministically for the same reason
     /// `QuickStatsSettings`/`FavoritesSettings` are: guarantees `.first` always resolves the same
     /// row if a duplicate-row race ever occurred (see those models' own headers for the proven
@@ -584,8 +589,26 @@ private struct RootView: View {
         Category.missingDefaultCategories(existing: categories).forEach { modelContext.insert($0) }
     }
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — no longer "create the one settings row if none exist."
+    /// First, a one-time (but always-safe-to-re-check) backfill assigns any pre-existing
+    /// account-less plan data (income/bills/settings from before this phase, when Monthly Plan was
+    /// global) onto Scott's existing Manual Account — see
+    /// `MonthlyPlanAccountMigrationService.backfillLegacyDataIfNeeded`'s own header for why this is
+    /// safe to run on every launch. Then every Manual Account that still has no
+    /// `MonthlyPlanSettings` row of its own gets a clean/default one created — covers a genuinely
+    /// brand-new account only when `AddAccountView`'s own immediate creation (the normal path)
+    /// somehow didn't run, never a silent clone of another account's plan.
     private func bootstrapDefaultMonthlyPlanSettingsIfNeeded() {
-        guard monthlyPlanSettingsList.isEmpty else { return }
-        modelContext.insert(MonthlyPlanSettings())
+        MonthlyPlanAccountMigrationService.backfillLegacyDataIfNeeded(
+            accounts: allAccounts,
+            incomeSources: allIncomeSources,
+            recurringExpenses: allRecurringExpenses,
+            monthlyPlanSettingsList: monthlyPlanSettingsList
+        )
+        MonthlyPlanAccountMigrationService.ensureSettingsExistForEveryAccount(
+            accounts: allAccounts,
+            monthlyPlanSettingsList: monthlyPlanSettingsList,
+            context: modelContext
+        )
     }
 }

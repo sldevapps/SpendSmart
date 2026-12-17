@@ -1,8 +1,12 @@
 import Foundation
 import SwiftData
 
-/// Singleton-style settings record for the Monthly Plan feature. The app expects exactly one
-/// instance; `RootView` creates a default on first launch, the same pattern as `BudgetSettings`.
+/// PER-ACCOUNT MONTHLY PLAN PHASE — no longer a true app-wide singleton: one instance now exists
+/// PER Manual Account (see `account` below), each independently editable. `BudgetSettings` remains
+/// the one genuinely global singleton (Scott's own explicit decision — weekly limit, warning
+/// threshold, pending setting, Budget Exclusions, and Auto Calculate account selection are NOT
+/// account-scoped by this phase). A row with `account == nil` is a pre-this-phase row not yet
+/// backfilled (see `MonthlyPlanAccountMigrationService`) — never treated as "the global plan."
 @Model
 final class MonthlyPlanSettings {
     var id: UUID
@@ -38,6 +42,11 @@ final class MonthlyPlanSettings {
     /// design (see `UserDataStoreManager`/`LegacyDataMigrator`); not yet enforced or required.
     var ownerUserID: UUID?
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account this Monthly Plan belongs to.
+    /// Optional, unidirectional, no relationship change to `Account` itself — same pattern
+    /// `RecurringExpense.paymentAccount` already established.
+    var account: Account?
+
     init(
         id: UUID = UUID(),
         monthlySavingsGoal: Decimal = 0,
@@ -47,7 +56,8 @@ final class MonthlyPlanSettings {
         plannedWeeklySpendingOverride: Decimal? = nil,
         createdAt: Date = .now,
         updatedAt: Date = .now,
-        ownerUserID: UUID? = nil
+        ownerUserID: UUID? = nil,
+        account: Account? = nil
     ) {
         self.id = id
         self.monthlySavingsGoal = monthlySavingsGoal
@@ -58,5 +68,6 @@ final class MonthlyPlanSettings {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.ownerUserID = ownerUserID
+        self.account = account
     }
 }

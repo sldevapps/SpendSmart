@@ -300,7 +300,12 @@ enum BudgetCalculator {
     static func isCounted(_ transaction: FinanceTransaction, includePending: Bool, context: SpendingContext, savingsPlaidAccountIds: Set<String> = []) -> Bool {
         guard !transaction.isExcludedFromReports else { return false }
         guard includePending || !transaction.isPending else { return false }
-        guard transaction.account == nil else { return false }
+        // REGISTER TOGGLE PHASE — an Account Register entry now counts toward Weekly/Monthly
+        // spending exactly like a dashboard +Expense, gated by its own `countsTowardWeeklyBudget`/
+        // `countsTowardMonthlySpending` toggle (see `countsToward`, below) — never unconditionally
+        // excluded just for having an `account` set. Per Scott's explicit product decision, new
+        // register entries default both toggles OFF (see `AddExpenseView`'s own fallback), so
+        // nothing counts unless he deliberately turns a specific transaction's toggle on.
         // See spendingDelta's own header — a Fixed Bill payment never counts directly.
         guard transaction.linkedRecurringExpense == nil else { return false }
         // SAVINGS-TRANSFER STRUCTURAL EXCLUSION — see `isSavingsRelatedTransfer`'s own header:
@@ -397,10 +402,9 @@ enum BudgetCalculator {
     private static func spendingDelta(for transaction: FinanceTransaction, in interval: DateInterval, includePending: Bool, context: SpendingContext, savingsPlaidAccountIds: Set<String> = []) -> Decimal? {
         guard intervalContainsHalfOpen(interval, transaction.date), !transaction.isExcludedFromReports else { return nil }
         guard includePending || !transaction.isPending else { return nil }
-        // SPENDING SPEC — an entry that belongs to an Account Register never counts toward weekly
-        // or monthly spending. Only a dashboard +Expense (no register) and tracked connected-account
-        // rows count. Registers feed the Saved stat only, which reads them on its own terms.
-        guard transaction.account == nil else { return nil }
+        // REGISTER TOGGLE PHASE — see `isCounted`'s own header: an Account Register entry now
+        // counts exactly like a dashboard +Expense, gated by its own per-entry toggle rather than
+        // unconditionally excluded for having an `account` set.
         guard transaction.linkedRecurringExpense == nil else { return nil }
         // SAVINGS-TRANSFER STRUCTURAL EXCLUSION — see `isSavingsRelatedTransfer`'s own header.
         guard !isSavingsRelatedTransfer(transaction, savingsPlaidAccountIds: savingsPlaidAccountIds) else { return nil }

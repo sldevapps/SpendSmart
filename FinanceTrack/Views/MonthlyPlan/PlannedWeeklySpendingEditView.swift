@@ -13,6 +13,9 @@ struct PlannedWeeklySpendingEditView: View {
     /// real Monthly Plan's current Average Monthly Flexible Spending — passed in so this view does
     /// no calculation of its own (Part 13: one authoritative formula path, never duplicated here).
     let automaticAmount: Decimal
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account a NEWLY created settings row (when
+    /// `settings` is `nil`) belongs to. Never used to reassign an already-existing `settings` row.
+    var account: Account? = nil
 
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
@@ -25,9 +28,10 @@ struct PlannedWeeklySpendingEditView: View {
     @State private var autosaveTask: Task<Void, Never>?
     @State private var autosaveStatus: AutosaveStatus = .idle
 
-    init(settings: MonthlyPlanSettings?, automaticAmount: Decimal) {
+    init(settings: MonthlyPlanSettings?, automaticAmount: Decimal, account: Account? = nil) {
         self.settings = settings
         self.automaticAmount = automaticAmount
+        self.account = account
         let override = settings?.plannedWeeklySpendingOverride
         // PLANNED WEEKLY AUTOMATIC/ZERO CORRECTION — a stored override is only ever shown as
         // Custom when it's positive; `nil` or a stale non-positive value (never written going
@@ -193,7 +197,7 @@ struct PlannedWeeklySpendingEditView: View {
             existing.plannedWeeklySpendingOverride = override
             existing.updatedAt = .now
         } else {
-            let created = MonthlyPlanSettings(plannedWeeklySpendingOverride: override)
+            let created = MonthlyPlanSettings(plannedWeeklySpendingOverride: override, account: account)
             modelContext.insert(created)
             createdSettings = created
         }

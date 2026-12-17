@@ -134,8 +134,7 @@ struct ExcludeTransactionsView: View {
                 .padding(.vertical, Theme.Spacing.lg)
             }
             .background(Theme.backgroundGradient.ignoresSafeArea())
-            .navigationTitle("Exclude Transactions")
-            .navigationBarTitleDisplayMode(.inline)
+            .adaptiveInlineNavigationTitle("Exclude Transactions")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }

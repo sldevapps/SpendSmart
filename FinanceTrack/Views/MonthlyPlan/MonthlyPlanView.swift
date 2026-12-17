@@ -86,6 +86,10 @@ struct MonthlyPlanView: View {
     @Query private var budgetSettingsList: [BudgetSettings]
     @Query(sort: \FinanceTransaction.date, order: .reverse) private var transactions: [FinanceTransaction]
     @Query(sort: \SavingsEntry.date, order: .reverse) private var allSavingsEntries: [SavingsEntry]
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — every Manual Account Monthly Plan can belong to; same
+    /// non-archived/non-credit-card/alphabetical scope `ManualAccountDetailView`'s own Choose
+    /// Account uses, so the two pickers always offer the identical account set.
+    @Query(sort: \Account.name) private var allAccounts: [Account]
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -127,13 +131,52 @@ struct MonthlyPlanView: View {
     @State private var isPresentingAskSpendSmart = false
     /// SAVED THIS MONTH — presentation-only trigger for the Add Savings sheet.
     @State private var isPresentingAddSavings = false
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account's plan is currently shown/edited.
+    /// `nil` means "not yet explicitly chosen this session" — `effectiveAccount` below resolves it
+    /// to the first (alphabetically) Manual Account in that case, never leaves the screen with no
+    /// account at all while one exists. Keyed by stable `Account.id`, never index/name, so a
+    /// rename can never invalidate the current selection (matches Account Register's own Choose
+    /// Account identity rule).
+    @State private var selectedAccountID: UUID?
+    @State private var isPresentingChooseAccount = false
+    @State private var isPresentingAddAccountFromChooser = false
+
+    /// Every account Monthly Plan can belong to — identical scope/sort to
+    /// `ManualAccountDetailView`'s own Choose Account list.
+    private var manualAccounts: [Account] {
+        allAccounts
+            .filter { !$0.isArchived && $0.type != .creditCard }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// The account whose plan is actually displayed right now — the explicitly selected one if it
+    /// still exists among `manualAccounts`, otherwise the first available (covers "never chosen
+    /// yet this session" and "the previously-selected account was deleted/archived" identically,
+    /// always falling back to a real account rather than a blank screen while one exists). `nil`
+    /// only when there are zero Manual Accounts at all.
+    private var effectiveAccount: Account? {
+        if let selectedAccountID, let match = manualAccounts.first(where: { $0.id == selectedAccountID }) {
+            return match
+        }
+        return manualAccounts.first
+    }
+
+    /// This account's own income/bills, BEFORE the `isActive` filter — the direct input to
+    /// `summary`/the Scenario sheet, which have always read every row (active or not) themselves;
+    /// only presentation (`activeIncomeSources`/`activeRecurringExpenses` below) narrows to active.
+    private var accountIncomeSources: [IncomeSource] {
+        allIncomeSources.filter { $0.account?.id == effectiveAccount?.id }
+    }
+    private var accountRecurringExpenses: [RecurringExpense] {
+        allRecurringExpenses.filter { $0.planAccount?.id == effectiveAccount?.id }
+    }
 
     private var activeIncomeSources: [IncomeSource] {
-        allIncomeSources.filter { $0.isActive }
+        accountIncomeSources.filter { $0.isActive }
     }
 
     private var activeRecurringExpenses: [RecurringExpense] {
-        allRecurringExpenses.filter { $0.isActive }
+        accountRecurringExpenses.filter { $0.isActive }
     }
 
     /// Presentation filtering ONLY — narrows what `fixedBillsSection` renders, never what
@@ -172,7 +215,7 @@ struct MonthlyPlanView: View {
         return PlanTiming.allCases.filter { $0 == .customDate || presentTimings.contains($0) }
     }
 
-    private var planSettings: MonthlyPlanSettings? { planSettingsList.first }
+    private var planSettings: MonthlyPlanSettings? { planSettingsList.first { $0.account?.id == effectiveAccount?.id } }
     private var budgetSettings: BudgetSettings? { budgetSettingsList.first }
 
     /// LOCKED PRODUCT RULE — a Secondary must never see savings-planning/savings-entry controls,
@@ -214,8 +257,14 @@ struct MonthlyPlanView: View {
     private var summary: MonthlyPlanCalculator.Summary {
         MonthlyPlanCalculator.summary(
             month: monthInterval,
-            incomeSources: allIncomeSources,
-            recurringExpenses: allRecurringExpenses,
+            // PER-ACCOUNT MONTHLY PLAN PHASE — income/bills/settings (the PLAN's inputs) are scoped
+            // to whichever account is selected; `transactions` below is deliberately left the full,
+            // unscoped app-wide list. Per Scott's own explicit decision, "actual spending" keeps the
+            // exact same global meaning Weekly/Dashboard already give it — only the plan you're
+            // comparing that real spending against changes per account, never what counts as real
+            // spending itself.
+            incomeSources: accountIncomeSources,
+            recurringExpenses: accountRecurringExpenses,
             planSettings: planSettings,
             weeklyBudgetLimit: budgetSettings?.weeklySpendingLimit ?? 0,
             transactions: transactions,
@@ -289,6 +338,7 @@ struct MonthlyPlanView: View {
             ScrollView {
                 VStack(spacing: Theme.Spacing.lg) {
                     header
+                    chooseAccountSection
 
                     MonthlyPlanHeroCard(
                         summary: summary,
@@ -328,6 +378,7 @@ struct MonthlyPlanView: View {
                 // particularly relevant to questions like "if I save $1,000 this month, what can
                 // I spend?" (the exact Phase 1 required-proof example), so this screen passes
                 // `.monthlyPlan` context.
+#if DEBUG
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         isPresentingAskSpendSmart = true
@@ -339,20 +390,26 @@ struct MonthlyPlanView: View {
                     // this correction only changes Weekly/Activity/Manual Accounts placement).
                     .accessibilityLabel("SpendAI")
                 }
+                
+#endif
             }
             .toolbarBackground(.hidden, for: .navigationBar)
+#if DEBUG
             .sheet(isPresented: $isPresentingAskSpendSmart) {
                 AskSpendSmartView(screenContext: .monthlyPlan)
             }
+#endif
             .sheet(isPresented: $isPresentingScenario) {
-                // MONTHLY PLAN SCENARIO MODE — deliberately passes allIncomeSources/
-                // allRecurringExpenses (the complete, unfiltered @Query results), never
-                // activeIncomeSources/filteredRecurringExpenses — Scenario must start from every
-                // active item regardless of the Fixed Bills Timing Filter's current selection
-                // (that filter is presentation-only and lives entirely in this view).
+                // MONTHLY PLAN SCENARIO MODE — deliberately passes accountIncomeSources/
+                // accountRecurringExpenses (every row for the CURRENTLY SELECTED account, complete
+                // and unfiltered by active-state), never activeIncomeSources/filteredRecurringExpenses
+                // — Scenario must start from every item for this account regardless of the Fixed
+                // Bills Timing Filter's current selection (that filter is presentation-only and
+                // lives entirely in this view), but must never pull in a DIFFERENT account's items
+                // now that Monthly Plan is per-account.
                 MonthlyPlanScenarioView(
-                    incomeSources: allIncomeSources,
-                    recurringExpenses: allRecurringExpenses,
+                    incomeSources: accountIncomeSources,
+                    recurringExpenses: accountRecurringExpenses,
                     planSettings: planSettings,
                     weeklyBudgetLimit: budgetSettings?.weeklySpendingLimit ?? 0,
                     transactions: transactions,
@@ -364,24 +421,25 @@ struct MonthlyPlanView: View {
                 )
             }
             .sheet(isPresented: $isPresentingAddIncome) {
-                AddEditIncomeSourceView()
+                AddEditIncomeSourceView(account: effectiveAccount)
             }
             .sheet(item: $incomeSourcePendingEdit) { source in
                 AddEditIncomeSourceView(incomeSource: source)
             }
             .sheet(isPresented: $isPresentingAddExpense) {
-                AddEditRecurringExpenseView()
+                AddEditRecurringExpenseView(planAccount: effectiveAccount)
             }
             .sheet(item: $expensePendingEdit) { expense in
                 AddEditRecurringExpenseView(recurringExpense: expense)
             }
             .sheet(isPresented: $isPresentingSavingsGoalEdit) {
-                MonthlyPlanSettingsEditView(settings: planSettings)
+                MonthlyPlanSettingsEditView(settings: planSettings, account: effectiveAccount)
             }
             .sheet(isPresented: $isPresentingPlannedWeeklySpendingEdit) {
                 PlannedWeeklySpendingEditView(
                     settings: planSettings,
-                    automaticAmount: MonthlyPlanCalculator.automaticPlannedWeeklySpending(flexibleSpendingAvailable: correctedFlexibleSpendingAvailable)
+                    automaticAmount: MonthlyPlanCalculator.automaticPlannedWeeklySpending(flexibleSpendingAvailable: correctedFlexibleSpendingAvailable),
+                    account: effectiveAccount
                 )
             }
             .sheet(item: $planningInfoTopic) { topic in
@@ -389,6 +447,23 @@ struct MonthlyPlanView: View {
             }
             .sheet(isPresented: $isPresentingAddSavings) {
                 AddSavingsEntryView()
+            }
+            .sheet(isPresented: $isPresentingChooseAccount) {
+                ChooseManualAccountView(
+                    accounts: manualAccounts,
+                    selectedAccountID: effectiveAccount?.id ?? UUID(),
+                    onSelect: { account in
+                        selectedAccountID = account.id
+                        isPresentingChooseAccount = false
+                    },
+                    onAddAccount: {
+                        isPresentingChooseAccount = false
+                        isPresentingAddAccountFromChooser = true
+                    }
+                )
+            }
+            .sheet(isPresented: $isPresentingAddAccountFromChooser) {
+                AddAccountView()
             }
             .confirmationDialog(
                 "Archive \(incomeSourcePendingArchive?.name ?? "Income Source")?",
@@ -466,6 +541,37 @@ struct MonthlyPlanView: View {
             Spacer()
         }
         .padding(.horizontal, Theme.Spacing.lg)
+    }
+
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — shown only when more than one Manual Account exists
+    /// (`manualAccounts` already excludes archived/credit-card accounts), below the "Monthly Plan"
+    /// heading per Scott's own explicit placement, matching `ManualAccountDetailView`'s own Choose
+    /// Account styling. With exactly one Manual Account, this renders nothing — today's UI is
+    /// preserved unchanged.
+    @ViewBuilder
+    private var chooseAccountSection: some View {
+        if manualAccounts.count > 1 {
+            Button { isPresentingChooseAccount = true } label: {
+                CardBackground(padding: Theme.Spacing.md) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Choose Account")
+                                .font(Theme.captionFont)
+                                .foregroundStyle(Theme.textTertiary)
+                            Text(effectiveAccount?.name ?? "Select Account")
+                                .font(Theme.bodyFont.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, Theme.Spacing.lg)
+        }
     }
 
     // MARK: - Income
@@ -855,8 +961,19 @@ struct MonthlyPlanView: View {
     /// override-aware weekly value exactly, with no signature change and no new writer.
     /// Propagates immediately (no polling) so Dashboard/other direct `BudgetSettings` readers see
     /// the derived values right away, not only the next time Settings happens to reopen.
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — `BudgetSettings` stays the one genuinely global singleton
+    /// (Scott's own explicit decision), so only the PRIMARY account's plan (the earliest-created
+    /// Manual Account — see `MonthlyPlanAccountMigrationService.primaryAccount`) is ever allowed to
+    /// drive it. Viewing/editing a different account's plan here must never overwrite the global
+    /// Weekly limit with that other account's own numbers — this guard is exactly what prevents
+    /// that cross-contamination. With only one Manual Account, that account IS the primary one, so
+    /// behavior is unchanged from before this phase.
+    private var isPrimaryAccountSelected: Bool {
+        effectiveAccount?.id == MonthlyPlanAccountMigrationService.primaryAccount(in: manualAccounts)?.id
+    }
+
     private func applyBudgetAutoCalculateIfNeeded() {
-        guard let budgetSettings else { return }
+        guard isPrimaryAccountSelected, let budgetSettings else { return }
         let goal = summary.monthlySavingsGoal
         let expectedWeeklyLimit = plannedWeeklySpending
         guard budgetSettings.monthlyGoal != goal || budgetSettings.weeklySpendingLimit != expectedWeeklyLimit else { return }

@@ -27,11 +27,40 @@ final class FavoritesSettings {
     /// no migration needed, matching this model's own lightweight-migration-friendly convention.
     var checkingRegisterAccountID: UUID?
 
-    init(id: UUID = UUID(), orderedDestinationIDs: [String] = [], updatedAt: Date = .now, checkingRegisterAccountID: UUID? = nil) {
+    /// ACCOUNT VIEW ORDER PHASE — Scott's preferred display order for account-selection UI
+    /// (Dashboard Recent Activity, Weekly Daily Breakdown), as a list of stable `ActivityTab.id`
+    /// values (a Plaid `account_id`, or the literal `"manual"` for the Manual Transactions
+    /// bucket) — the same identity `ActivityTabPresenter`/`ExpenseListView` already use, never a
+    /// new naming scheme. Empty means "no explicit preference yet" — every such surface then keeps
+    /// its own existing canonical order (see `AccountViewOrderResolver`'s own header). A stale/
+    /// unrecognized id is simply never matched against a current option — always read through
+    /// `AccountViewOrderResolver`, never this raw array directly.
+    var orderedAccountKeys: [String] = []
+
+    /// ACCOUNT VIEW ORDER PHASE — which account Activity should initially open to, keyed the SAME
+    /// way `orderedAccountKeys` is. `nil` means "no explicit choice yet" — Activity then falls back
+    /// to its existing canonical default. Deliberately INDEPENDENT of `orderedAccountKeys` —
+    /// reordering accounts must never change this, and changing this must never reorder anything.
+    var activityDefaultAccountKey: String?
+
+    /// CONNECTED ACCOUNTS COLLAPSIBLE PHASE — whether Dashboard's Connected Accounts section shows
+    /// its account cards or just its header. Defaults to `true` (expanded) so every pre-existing
+    /// row (and every user who has never touched this control) keeps today's exact appearance —
+    /// this must never retroactively hide accounts nobody asked to hide. Presentation only, exactly
+    /// like `orderedAccountKeys` — no calculator anywhere may ever read this field.
+    var isConnectedAccountsExpanded: Bool = true
+
+    init(
+        id: UUID = UUID(), orderedDestinationIDs: [String] = [], updatedAt: Date = .now, checkingRegisterAccountID: UUID? = nil,
+        orderedAccountKeys: [String] = [], activityDefaultAccountKey: String? = nil, isConnectedAccountsExpanded: Bool = true
+    ) {
         self.id = id
         self.orderedDestinationIDs = orderedDestinationIDs
         self.updatedAt = updatedAt
         self.checkingRegisterAccountID = checkingRegisterAccountID
+        self.orderedAccountKeys = orderedAccountKeys
+        self.activityDefaultAccountKey = activityDefaultAccountKey
+        self.isConnectedAccountsExpanded = isConnectedAccountsExpanded
     }
 
     /// The recognized subset of `orderedDestinationIDs`, in the same order — the ONLY safe way to
@@ -49,6 +78,8 @@ final class FavoritesSettings {
         for raw in orderedDestinationIDs {
             guard let parsed = FavoriteDestinationID(rawValue: raw) else { continue }
             let canonical = parsed.canonicalDisplayDestination
+            // SpendAI is DEBUG-only for now: an already-saved SpendAI favorite is hidden (not deleted) in Release.
+            if canonical == .insights, !SpendAIFeature.isEnabled { continue }
             guard !seen.contains(canonical) else { continue }
             seen.insert(canonical)
             result.append(canonical)
@@ -94,6 +125,34 @@ final class FavoritesSettings {
     func setCheckingRegisterAccount(_ accountID: UUID?) {
         guard checkingRegisterAccountID != accountID else { return }
         checkingRegisterAccountID = accountID
+        updatedAt = .now
+    }
+
+    /// ACCOUNT VIEW ORDER PHASE — the one place `orderedAccountKeys` is ever written, called only
+    /// from an explicit, user-visible-context reorder action (`AccountViewOrderView`'s own
+    /// `.onMove`) — never a passive side effect of rendering any other screen.
+    func setAccountOrder(_ keys: [String]) {
+        guard orderedAccountKeys != keys else { return }
+        orderedAccountKeys = keys
+        updatedAt = .now
+    }
+
+    /// ACCOUNT VIEW ORDER PHASE — the one place `activityDefaultAccountKey` is ever written,
+    /// called only from an explicit, user-visible-context selection (the Activity Default Account
+    /// picker's own confirm action) — never a passive side effect of rendering Activity itself.
+    func setActivityDefaultAccount(_ key: String?) {
+        guard activityDefaultAccountKey != key else { return }
+        activityDefaultAccountKey = key
+        updatedAt = .now
+    }
+
+    /// CONNECTED ACCOUNTS COLLAPSIBLE PHASE — the one place `isConnectedAccountsExpanded` is ever
+    /// written, called only from an explicit tap on the Dashboard's Connected Accounts header
+    /// (`DashboardView.toggleConnectedAccountsExpanded`) — never a passive side effect of merely
+    /// rendering the Dashboard.
+    func setConnectedAccountsExpanded(_ expanded: Bool) {
+        guard isConnectedAccountsExpanded != expanded else { return }
+        isConnectedAccountsExpanded = expanded
         updatedAt = .now
     }
 

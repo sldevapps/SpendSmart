@@ -131,7 +131,9 @@ enum MonthlyPlanCalculator {
     ) -> [BillPaymentVarianceEntry] {
         var actualPaidByBillID: [UUID: Decimal] = [:]
         for transaction in transactions {
-            guard let bill = transaction.linkedRecurringExpense, month.contains(transaction.date) else { continue }
+            // Date test first: it is a plain value compare, while reading `linkedRecurringExpense` is a relationship
+            // read on every row. Same result either way.
+            guard month.contains(transaction.date), let bill = transaction.linkedRecurringExpense else { continue }
             switch transaction.type {
             case .expense: actualPaidByBillID[bill.id, default: 0] += transaction.amount
             case .refund: actualPaidByBillID[bill.id, default: 0] -= transaction.amount

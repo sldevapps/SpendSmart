@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// Formats a `Decimal` money value the same plain, locale-independent way
@@ -71,11 +73,29 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
     private let incomeSources: [IncomeSource]
     private let recurringExpenses: [RecurringExpense]
     private let budgetSettings: BudgetSettings?
+    /// The GLOBAL/legacy Monthly Plan settings row — used only by the unscoped `financialSummary()`/
+    /// `billsStatus()` overloads (Quick Stats and any other caller that intentionally never asks
+    /// "which account"). Left exactly as every pre-existing caller already provides it (today,
+    /// whichever row that caller's own `.first` resolves to) — see this phase's own report for why
+    /// Quick Stats' aggregation across multiple account-scoped plans is a flagged, unresolved
+    /// product question, not silently changed here.
     private let monthlyPlanSettings: MonthlyPlanSettings?
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — every Monthly Plan settings row, so a NAMED-account
+    /// question ("What is my Checking Monthly Plan?") can resolve that SPECIFIC account's row —
+    /// never used by the unscoped overloads above. Defaults empty so every pre-existing call site
+    /// (including test fixtures) keeps compiling unchanged.
+    private let monthlyPlanSettingsList: [MonthlyPlanSettings]
     /// FULL VISIBILITY PHASE — needed for `savingsStatus()`'s `SavingsCalculator.savedThisMonth`
     /// call; every other new tool reuses inputs already loaded above.
     private let savingsEntries: [SavingsEntry]
     private let now: Date
+    /// SPENDAI APP KNOWLEDGE PHASE — the SAME screen-launch context `AskSpendSmartView` already
+    /// threads through to the model's instructions hint (see `AskSpendSmartScreenContext`'s own
+    /// header) — reused here, never a new tracking mechanism, purely so a bare "what does THIS
+    /// mean?" can resolve against the screen SpendAI was opened from. `nil` for every context that
+    /// doesn't supply one (e.g. every existing test fixture), which always falls back to asking for
+    /// clarification rather than guessing.
+    let screenContext: AskSpendSmartScreenContext?
 
     init(
         transactions: [FinanceTransaction],
@@ -86,7 +106,9 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         budgetSettings: BudgetSettings?,
         monthlyPlanSettings: MonthlyPlanSettings?,
         savingsEntries: [SavingsEntry] = [],
-        now: Date = .now
+        now: Date = .now,
+        monthlyPlanSettingsList: [MonthlyPlanSettings] = [],
+        screenContext: AskSpendSmartScreenContext? = nil
     ) {
         self.transactions = transactions
         self.accounts = accounts
@@ -97,7 +119,18 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         self.monthlyPlanSettings = monthlyPlanSettings
         self.savingsEntries = savingsEntries
         self.now = now
+        self.monthlyPlanSettingsList = monthlyPlanSettingsList
+        self.screenContext = screenContext
     }
+
+    /// Read-only access to the snapshot's transactions for tests of the shared engine.
+    var allTransactionsForTesting: [FinanceTransaction] { transactions }
+
+    /// The moment this snapshot was taken.
+    var referenceDate: Date { now }
+
+    /// Whether `range` includes the moment this snapshot was taken ("is this the current month?").
+    func rangeIncludesNow(_ range: DateInterval) -> Bool { range.contains(now) }
 
     /// TRANSACTION SEARCH RELIABILITY FIX — exposed so `SystemAskSpendSmartService` can ground its
     /// on-device model's instructions with "today's date," letting the model reliably resolve
@@ -141,7 +174,56 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let weeklySpendingLimit: String
     }
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account a Monthly Plan/Bills question refers
+    /// to. `nameFilter` is matched the same way `manualRegisterStatus(accountNameFilter:)` already
+    /// matches one (case-insensitive substring against the real account name) — never invented,
+    /// never guessed when it doesn't resolve to exactly one account.
+    enum PlanAccountResolution: Sendable {
+        case resolved(Account)
+        /// Two or more Manual Accounts exist and the question didn't name one unambiguously —
+        /// callers must ask, never silently pick one. Carries every candidate's name for the reply.
+        case ambiguous(accountNames: [String])
+        /// No Manual Account exists at all yet — callers fall back to the unscoped/global overload.
+        case noAccountsYet
+    }
+
+    func resolvePlanAccount(nameFilter: String?) -> PlanAccountResolution {
+        let candidates = accounts.filter { !$0.isArchived && $0.type != .creditCard }
+        guard !candidates.isEmpty else { return .noAccountsYet }
+        if let nameFilter, !nameFilter.isEmpty {
+            let named = candidates.filter { $0.name.localizedCaseInsensitiveContains(nameFilter) }
+            if named.count == 1, let only = named.first { return .resolved(only) }
+            if named.count > 1 { return .ambiguous(accountNames: named.map(\.name).sorted()) }
+            // A named filter that matched nothing falls through to the unscoped-count check below,
+            // same as every other "unrecognized filter, don't error, just don't narrow" precedent.
+        }
+        if candidates.count == 1, let only = candidates.first { return .resolved(only) }
+        // Several accounts exist, but if exactly ONE of them actually owns any plan data, that is the
+        // only plan there is — nothing is being guessed. Two or more owners still means asking.
+        let owners = candidates.filter { account in
+            incomeSources.contains { $0.account?.id == account.id }
+                || recurringExpenses.contains { $0.planAccount?.id == account.id }
+                || monthlyPlanSettingsList.contains { $0.account?.id == account.id }
+        }
+        if owners.count == 1, let only = owners.first { return .resolved(only) }
+        return .ambiguous(accountNames: candidates.map(\.name).sorted())
+    }
+
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — the SAME `FinancialSummaryResult` shape as the unscoped
+    /// `financialSummary()` below, but computed from exactly ONE resolved account's own income,
+    /// bills, and settings — never mixed with another account's.
+    func financialSummary(forResolvedAccount account: Account) -> FinancialSummaryResult {
+        let accountIncome = incomeSources.filter { $0.account?.id == account.id }
+        let accountBills = recurringExpenses.filter { $0.planAccount?.id == account.id }
+        let accountSettings = monthlyPlanSettingsList.first { $0.account?.id == account.id }
+        return financialSummary(incomeSources: accountIncome, recurringExpenses: accountBills, planSettings: accountSettings)
+    }
+
     func financialSummary() -> FinancialSummaryResult {
+        financialSummary(incomeSources: incomeSources, recurringExpenses: recurringExpenses, planSettings: monthlyPlanSettings)
+    }
+
+    private func financialSummary(incomeSources: [IncomeSource], recurringExpenses: [RecurringExpense], planSettings monthlyPlanSettings: MonthlyPlanSettings?) -> FinancialSummaryResult {
         let summary = MonthlyPlanCalculator.summary(
             month: currentMonth,
             incomeSources: incomeSources,
@@ -266,6 +348,11 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let spendingTotal: String
         let depositTotal: String
         let netTotal: String
+        /// The single largest / smallest money-out match and the largest deposit, chosen from EVERY
+        /// match (never just the capped detail rows) so "which one was largest?" is exact.
+        var largestSpent: TransactionResult? = nil
+        var smallestSpent: TransactionResult? = nil
+        var largestDeposit: TransactionResult? = nil
     }
 
     enum PendingFilter: Sendable, Equatable {
@@ -315,37 +402,44 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         merchant: String?,
         category: String?,
         pendingFilter: PendingFilter,
+        direction: SpendAIDirectionFilter = .any,
         resultLimit: Int = 50,
         connectedAccountsOnly: Bool = false
     ) -> TransactionSearchResult {
         let normalizedStart = startDate.map { DateRangeHelper.dayRangeContaining($0).start }
         let normalizedEnd = endDate.map { DateRangeHelper.dayRangeContaining($0).end }
 
-        // SpendAI transaction questions look at connected-account (Plaid) activity only: register
-        // entries and dashboard-entered expenses are not part of the answer.
-        let pool = connectedAccountsOnly ? transactions.filter { $0.source == .plaid } : transactions
-        let matches = Self.uniqueTransactionsForQuery(pool).filter { transaction in
-            if let normalizedStart, transaction.date < normalizedStart { return false }
-            if let normalizedEnd, transaction.date >= normalizedEnd { return false }
-            if let exactAmount, !AskSpendSmartAmountMatch.matches(transaction.amount, exactAmount) { return false }
-            if let accountName, !accountName.isEmpty, !matchesAccountFilter(transaction, filter: accountName) { return false }
-            if let merchant, !merchant.isEmpty,
-               !transaction.displayName.localizedCaseInsensitiveContains(merchant) { return false }
-            if let category, !category.isEmpty,
-               !(transaction.category?.name.localizedCaseInsensitiveContains(category) ?? false) { return false }
-            switch pendingFilter {
-            case .all: break
-            case .pendingOnly: if !transaction.isPending { return false }
-            case .postedOnly: if transaction.isPending { return false }
-            }
-            return true
+        // Selection is delegated to the shared `TransactionQueryEngine` (the same engine SpendAI's
+        // record questions and the future register calculator use) — this method keeps its own
+        // signature, row shape and totals exactly as before.
+        // SpendAI transaction questions default to connected-account (Plaid) activity; register
+        // entries are included only when the caller says so (`connectedAccountsOnly == false`).
+        var query = TransactionQuery()
+        query.source = connectedAccountsOnly ? .connectedOnly : .all
+        if normalizedStart != nil || normalizedEnd != nil {
+            query.dateRange = DateInterval(start: normalizedStart ?? .distantPast, end: normalizedEnd ?? .distantFuture)
         }
-
-        let sorted = matches.sorted { lhs, rhs in
-            lhs.date != rhs.date ? lhs.date > rhs.date : lhs.id.uuidString < rhs.id.uuidString
+        query.exactAmount = exactAmount
+        if let accountName, !accountName.isEmpty { query.accountNames = [accountName] }
+        query.text = merchant
+        query.categoryName = category
+        switch pendingFilter {
+        case .all: query.pendingState = .any
+        case .pendingOnly: query.pendingState = .pendingOnly
+        case .postedOnly: query.pendingState = .postedOnly
         }
+        switch direction {
+        case .any: query.direction = .any
+        case .depositsOnly: query.direction = .moneyIn
+        case .spendingOnly: query.direction = .moneyOut
+        }
+        let matches = TransactionQueryEngine.matches(in: transactions, query: query, accountMatcher: { [self] transaction, name in
+            matchesAccountFilter(transaction, filter: name)
+        })
+        // The engine returns newest first with a stable id tie-break.
+        let sorted = matches
         let limited = Array(sorted.prefix(resultLimit))
-        let results = limited.map { transaction in
+        func row(_ transaction: FinanceTransaction) -> TransactionResult {
             TransactionResult(
                 date: Self.localDateString(transaction.date),
                 amount: AskSpendSmartMoneyFormat.string(transaction.amount),
@@ -358,6 +452,13 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
                 direction: Self.isMoneyOut(transaction.type) ? "spent" : "deposit"
             )
         }
+        let results = limited.map(row)
+        // Ties go to the most recent (the list is already newest-first), so the answer is stable.
+        let moneyOut = sorted.filter { Self.isMoneyOut($0.type) }
+        let moneyIn = sorted.filter { !Self.isMoneyOut($0.type) }
+        let largestSpent = moneyOut.max { $0.amount < $1.amount }
+        let smallestSpent = moneyOut.min { $0.amount < $1.amount }
+        let largestDeposit = moneyIn.max { $0.amount < $1.amount }
 
         var spent = Decimal(0)
         var deposited = Decimal(0)
@@ -374,16 +475,16 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
             appliedRangeEnd: normalizedEnd.map { Self.localDateString(Calendar.current.date(byAdding: .day, value: -1, to: $0) ?? $0) },
             spendingTotal: AskSpendSmartMoneyFormat.string(spent),
             depositTotal: AskSpendSmartMoneyFormat.string(deposited),
-            netTotal: AskSpendSmartMoneyFormat.string(deposited - spent)
+            netTotal: AskSpendSmartMoneyFormat.string(deposited - spent),
+            largestSpent: largestSpent.map(row),
+            smallestSpent: smallestSpent.map(row),
+            largestDeposit: largestDeposit.map(row)
         )
     }
 
     /// Money leaving an account, matching `signedActivityAmount` on the Activity screen.
     private static func isMoneyOut(_ type: TransactionType) -> Bool {
-        switch type {
-        case .expense, .transferWithdrawal, .transferToSavings, .adjustmentDecrease: return true
-        case .refund, .income, .transferDeposit, .transfer, .creditCardPayment, .balanceAdjustment, .adjustmentIncrease: return false
-        }
+        TransactionQueryEngine.isMoneyOut(type)
     }
 
     /// "yyyy-MM-dd" in the device's local calendar, so an evening purchase is never shown on the
@@ -398,19 +499,7 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
     /// present (`importedFromTransactionId`). Never merges rows just because amount, merchant or
     /// date match.
     static func uniqueTransactionsForQuery(_ all: [FinanceTransaction]) -> [FinanceTransaction] {
-        let presentIds = Set(all.map(\.id))
-        var seenIds = Set<UUID>()
-        var seenExternalIds = Set<String>()
-        var unique: [FinanceTransaction] = []
-        unique.reserveCapacity(all.count)
-        for transaction in all {
-            guard seenIds.insert(transaction.id).inserted else { continue }
-            if let sourceId = transaction.importedFromTransactionId, presentIds.contains(sourceId) { continue }
-            if transaction.source == .plaid, let externalId = transaction.externalTransactionId, !externalId.isEmpty,
-               !seenExternalIds.insert(externalId).inserted { continue }
-            unique.append(transaction)
-        }
-        return unique
+        TransactionQueryEngine.uniqueTransactions(all)
     }
 
     /// The Budget Settings week-start preference, for resolving "this week"/"last week".
@@ -443,10 +532,182 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
     private func matchesAccountFilter(_ transaction: FinanceTransaction, filter: String) -> Bool {
         if let manualName = transaction.account?.name, manualName.localizedCaseInsensitiveContains(filter) { return true }
         if let institutionName = transaction.account?.institutionName, institutionName.localizedCaseInsensitiveContains(filter) { return true }
+        // The register screen lists an entry in BOTH registers of a transfer (`account` OR `transferDestinationAccount`),
+        // so an account-scoped search must see the destination side too.
+        if let destination = transaction.transferDestinationAccount {
+            if destination.name.localizedCaseInsensitiveContains(filter) { return true }
+            if let institution = destination.institutionName, institution.localizedCaseInsensitiveContains(filter) { return true }
+        }
         if let connectedLabel = ConnectedAccountOptionPresenter.label(forAccountId: transaction.plaidAccountId, in: plaidConnections),
            connectedLabel.localizedCaseInsensitiveContains(filter) { return true }
         return false
     }
+
+    // MARK: - 3b. Record questions (checks, payees, register entries, bill classifications)
+    //
+    // Selection and every total come from the shared `TransactionQueryEngine`; this section only
+    // supplies the context-specific pieces (account-name matching against connected accounts, the
+    // names of things the user actually has, and planned-vs-paid bills).
+
+    /// The names of things this user actually has, read from their own data — so recognising a payee,
+    /// an account or a category never depends on a keyword list.
+    struct RecordEntities: Sendable, Equatable {
+        /// Payee/description strings on register (non-Plaid) entries.
+        let registerPayees: [String]
+        /// Payee strings on connected (Plaid) activity.
+        let connectedPayees: [String]
+        /// Manual account names, their institutions, and connected account labels.
+        let accountNames: [String]
+        let categoryNames: [String]
+    }
+
+    func recordEntities() -> RecordEntities {
+        var registerSeen = Set<String>(), connectedSeen = Set<String>()
+        var register: [String] = [], connected: [String] = []
+        for transaction in transactions {
+            let name = transaction.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let key = TransactionQueryEngine.normalize(name)
+            guard !key.isEmpty else { continue }
+            if transaction.source == .plaid {
+                if connectedSeen.insert(key).inserted { connected.append(name) }
+            } else if registerSeen.insert(key).inserted {
+                register.append(name)
+            }
+        }
+        var accountSeen = Set<String>(), accountNames: [String] = []
+        func addAccount(_ raw: String?) {
+            guard let raw, !raw.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+            if accountSeen.insert(TransactionQueryEngine.normalize(raw)).inserted { accountNames.append(raw) }
+        }
+        for account in accounts { addAccount(account.name); addAccount(account.institutionName) }
+        for connection in plaidConnections {
+            addAccount(connection.institutionName)
+            for balance in (connection.cachedBalances ?? [:]).values { addAccount(balance.name) }
+        }
+        var categorySeen = Set<String>(), categories: [String] = []
+        for transaction in transactions {
+            if let name = transaction.category?.name, categorySeen.insert(TransactionQueryEngine.normalize(name)).inserted { categories.append(name) }
+        }
+        return RecordEntities(registerPayees: register, connectedPayees: connected, accountNames: accountNames, categoryNames: categories)
+    }
+
+    /// Runs a validated record request. Everything numeric is computed over EVERY match.
+    func recordAnswer(for request: SpendAIRecordRequest) -> SpendAIRecordAnswer {
+        let matcher: TransactionQueryEngine.AccountMatcher = { [self] transaction, name in
+            matchesAccountFilter(transaction, filter: name)
+        }
+        func records(_ query: TransactionQuery) -> [TransactionRecord] {
+            TransactionQueryEngine.matches(in: transactions, query: query, accountMatcher: matcher)
+                .map { TransactionRecord($0, accountName: resolvedAccountName(for: $0)) }
+        }
+        let all = records(request.query)
+        let aggregate = TransactionQueryEngine.aggregate(all)
+
+        var compareAggregate: TransactionAggregate?
+        if let compareRange = request.compareRange {
+            var other = request.query
+            other.dateRange = compareRange
+            compareAggregate = TransactionQueryEngine.aggregate(records(other))
+        }
+
+        // A miss on one side of the source boundary should say so, never silently look elsewhere.
+        var otherSourceCount = 0
+        if all.isEmpty, request.query.text != nil || request.query.checkNumber != nil, request.query.source != .all {
+            var other = request.query
+            other.source = request.query.source == .connectedOnly ? .registerOnly : .connectedOnly
+            otherSourceCount = records(other).count
+        }
+
+        var outsideRange = 0
+        if all.isEmpty, request.query.dateRange != nil {
+            var unbounded = request.query
+            unbounded.dateRange = nil
+            outsideRange = records(unbounded).count
+        }
+
+        // Planned bills of the asked classification that have no paid entry yet this month.
+        var scheduled: [SpendAIRecordAnswer.ScheduledBill] = []
+        if !request.query.billTimings.isEmpty, let range = request.query.dateRange, range.contains(now) {
+            let active = recurringExpenses.filter { bill in
+                guard bill.isActive, request.query.billTimings.contains(bill.timing) else { return false }
+                if request.query.accountNames.isEmpty { return true }
+                guard let planAccount = bill.planAccount?.name else { return false }
+                return request.query.accountNames.contains { planAccount.localizedCaseInsensitiveContains($0) }
+            }
+            let breakdown = MonthlyPlanCalculator.billPaymentVarianceBreakdown(recurringExpenses: active, transactions: transactions, in: currentMonth)
+            let paidIDs = Set(breakdown.map { $0.bill.id })
+            scheduled = active.filter { !paidIDs.contains($0.id) }
+                .sorted { $0.name < $1.name }
+                .map { SpendAIRecordAnswer.ScheduledBill(name: $0.name, amount: FixedBillsTimingFilter.displayAmount(for: $0), classification: $0.timing) }
+        }
+
+        let limit = SpendAIRecordAnswer.displayLimit
+        return SpendAIRecordAnswer(
+            request: request, records: Array(all.prefix(limit)), aggregate: aggregate,
+            compareAggregate: compareAggregate, otherSourceMatchCount: otherSourceCount,
+            outsideRangeMatchCount: outsideRange,
+            scheduledBills: scheduled, didTruncate: all.count > limit
+        )
+    }
+
+    // MARK: - Generic record access (used by the AI tool layer)
+
+    /// Every record matching `query`, newest first, with nothing capped. Totals are always computed
+    /// over this full set; callers cap only what they DISPLAY.
+    func matchingRecords(for query: TransactionQuery) -> [TransactionRecord] {
+        TransactionQueryEngine.matches(in: transactions, query: query, accountMatcher: { [self] transaction, name in
+            matchesAccountFilter(transaction, filter: name)
+        }).map { TransactionRecord($0, accountName: resolvedAccountName(for: $0)) }
+    }
+
+    /// How much data SpendAI can actually see, so a search can tell "searched and found nothing" apart
+    /// from "there was nothing to search".
+    struct DataCoverage: Sendable, Equatable {
+        let authorizedAccounts: Int
+        let manualRegisters: Int
+        let registerEntries: Int
+        let connectedEntries: Int
+    }
+
+    func dataCoverage() -> DataCoverage {
+        let unique = TransactionQueryEngine.uniqueTransactions(transactions)
+        let balances = accountBalances()
+        return DataCoverage(
+            authorizedAccounts: balances.count,
+            manualRegisters: balances.filter(\.isManual).count,
+            registerEntries: unique.filter { $0.source != .plaid }.count,
+            connectedEntries: unique.filter { $0.source == .plaid }.count
+        )
+    }
+
+    /// One scheduled (Monthly Plan) bill with its stored classification and this month's paid state.
+    struct ScheduledBillDetail: Sendable, Equatable {
+        let name: String
+        let amount: Decimal
+        let classification: PlanTiming
+        /// The stored day of month the bill is due, when the user set one.
+        let dueDay: Int?
+        let isPaidThisMonth: Bool
+        let paidAmount: Decimal?
+        let accountName: String?
+    }
+
+    func scheduledBillDetails() -> [ScheduledBillDetail] {
+        let active = recurringExpenses.filter(\.isActive)
+        let breakdown = MonthlyPlanCalculator.billPaymentVarianceBreakdown(recurringExpenses: active, transactions: transactions, in: currentMonth)
+        let paid = Dictionary(uniqueKeysWithValues: breakdown.map { ($0.bill.id, $0.actual) })
+        return active.sorted { $0.name < $1.name }.map { bill in
+            ScheduledBillDetail(
+                name: bill.name, amount: FixedBillsTimingFilter.displayAmount(for: bill), classification: bill.timing,
+                dueDay: bill.dayOfMonth, isPaidThisMonth: paid[bill.id] != nil, paidAmount: paid[bill.id],
+                accountName: bill.planAccount?.name
+            )
+        }
+    }
+
+    /// The day of the month "today" falls on, in the context's own clock.
+    var dayOfMonthNow: Int { Calendar.current.component(.day, from: now) }
 
     // MARK: - 4. Spending totals by category
 
@@ -843,7 +1104,16 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let paidTotal: String
     }
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — bills belonging to exactly ONE resolved account's plan.
+    func billsStatus(forResolvedAccount account: Account) -> BillsStatusResult {
+        billsStatus(recurringExpenses: recurringExpenses.filter { $0.planAccount?.id == account.id })
+    }
+
     func billsStatus() -> BillsStatusResult {
+        billsStatus(recurringExpenses: recurringExpenses)
+    }
+
+    private func billsStatus(recurringExpenses: [RecurringExpense]) -> BillsStatusResult {
         let activeBills = recurringExpenses.filter(\.isActive)
         let breakdown = MonthlyPlanCalculator.billPaymentVarianceBreakdown(recurringExpenses: activeBills, transactions: transactions, in: currentMonth)
         let actualByBillID = Dictionary(uniqueKeysWithValues: breakdown.map { ($0.bill.id, $0.actual) })
@@ -880,23 +1150,92 @@ final class AskSpendSmartToolContext: @unchecked Sendable {
         let savedViaTransferThisMonth: String
         let monthlySavingsGoal: String
         let totalSavingsToDate: String
+        /// The Dashboard's "Saved This Month" figure, from the same canonical calculator call:
+        /// savings added by hand + net register transfers/deposits into savings, never below zero.
+        var savedThisMonthCombined: String = ""
     }
 
     func savingsStatus() -> SavingsStatusResult {
-        SavingsStatusResult(
+        // Same Plaid-savings resolution the Dashboard and the sharing push use, so a Connected
+        // Savings withdrawal is netted here exactly as it is on the Dashboard.
+        let savingsPlaidIds = ConnectedAccountOptionPresenter.savingsAccountIds(for: plaidConnections)
+        return SavingsStatusResult(
             savedThisMonthManualEntries: AskSpendSmartMoneyFormat.string(SavingsCalculator.savedThisMonth(savingsEntries, in: currentMonth)),
-            savedViaTransferThisMonth: AskSpendSmartMoneyFormat.string(SavedViaTransferCalculator.savedThisMonth(transactions, in: currentMonth)),
+            savedViaTransferThisMonth: AskSpendSmartMoneyFormat.string(SavedViaTransferCalculator.savedThisMonth(transactions, in: currentMonth, savingsPlaidAccountIds: savingsPlaidIds)),
             monthlySavingsGoal: AskSpendSmartMoneyFormat.string(monthlyPlanSettings?.monthlySavingsGoal ?? 0),
-            totalSavingsToDate: AskSpendSmartMoneyFormat.string(SavingsCalculator.totalSavingsToDate(savingsEntries))
+            totalSavingsToDate: AskSpendSmartMoneyFormat.string(SavingsCalculator.totalSavingsToDate(savingsEntries)),
+            savedThisMonthCombined: AskSpendSmartMoneyFormat.string(SavedViaTransferCalculator.totalSavedThisMonth(entries: savingsEntries, transactions: transactions, in: currentMonth, savingsPlaidAccountIds: savingsPlaidIds))
         )
+    }
+
+    /// The month's savings goal and what has been saved toward it, as numbers (never re-derived by a model).
+    func savingsGoalProgress() -> (goal: Decimal, saved: Decimal, remaining: Decimal) {
+        let savingsPlaidIds = ConnectedAccountOptionPresenter.savingsAccountIds(for: plaidConnections)
+        let goal = monthlyPlanSettings?.monthlySavingsGoal ?? 0
+        let saved = SavedViaTransferCalculator.totalSavedThisMonth(entries: savingsEntries, transactions: transactions, in: currentMonth, savingsPlaidAccountIds: savingsPlaidIds)
+        return (goal, saved, max(goal - saved, 0))
+    }
+
+    // MARK: - 14b. Saved over a period (historical)
+    //
+    // The same canonical calculators the Dashboard's Saved card uses, applied to each month (or the
+    // exact range, when it is shorter than a month) and added up. No second savings formula.
+
+    struct SavingsHistoryResult: Sendable, Equatable {
+        struct Piece: Sendable, Equatable {
+            let label: String
+            let saved: Decimal
+        }
+        let total: Decimal
+        let pieces: [Piece]
+        let rangeLabel: String
+        /// True when the range reaches past today, so only the part up to now is counted.
+        let clippedToToday: Bool
+    }
+
+    func savingsHistory(in range: DateInterval, rangeLabel: String) -> SavingsHistoryResult {
+        let calendar = Calendar.current
+        let savingsPlaidIds = ConnectedAccountOptionPresenter.savingsAccountIds(for: plaidConnections)
+        let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) ?? now
+        let clipped = range.end > startOfTomorrow
+        let effectiveEnd = min(range.end, startOfTomorrow)
+        guard effectiveEnd > range.start else {
+            return SavingsHistoryResult(total: 0, pieces: [], rangeLabel: rangeLabel, clippedToToday: clipped)
+        }
+        let effective = DateInterval(start: range.start, end: effectiveEnd)
+
+        func saved(in interval: DateInterval) -> Decimal {
+            SavedViaTransferCalculator.totalSavedThisMonth(entries: savingsEntries, transactions: transactions, in: interval, savingsPlaidAccountIds: savingsPlaidIds)
+        }
+
+        let days = calendar.dateComponents([.day], from: effective.start, to: effective.end).day ?? 0
+        var pieces: [SavingsHistoryResult.Piece] = []
+        if days <= 31 {
+            pieces = [SavingsHistoryResult.Piece(label: rangeLabel, saved: saved(in: effective))]
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = calendar
+            formatter.dateFormat = "MMM yyyy"
+            var cursor = calendar.date(from: calendar.dateComponents([.year, .month], from: effective.start)) ?? effective.start
+            while cursor < effective.end, let next = calendar.date(byAdding: .month, value: 1, to: cursor) {
+                let piece = DateInterval(start: max(cursor, effective.start), end: min(next, effective.end))
+                if piece.duration > 0 { pieces.append(SavingsHistoryResult.Piece(label: formatter.string(from: cursor), saved: saved(in: piece))) }
+                cursor = next
+            }
+        }
+        return SavingsHistoryResult(total: pieces.reduce(Decimal(0)) { $0 + $1.saved }, pieces: pieces, rangeLabel: rangeLabel, clippedToToday: clipped)
     }
 
     // MARK: - 15. App feature knowledge — FULL VISIBILITY PHASE
     //
-    // A small, static, code-defined description source (Part 14) — the model must never guess
-    // product functionality from a feature's name alone. Keyword-matched rather than requiring an
-    // exact feature name, since a user's real phrasing varies ("what's Auto Calculate" / "what does
-    // auto calculate do" / "explain auto calculate").
+    // SUPERSEDED by `SpendAIAppKnowledgeCatalog` (SPENDAI APP KNOWLEDGE PHASE) — that catalog is now
+    // the ONE authoritative source `SpendAIDataRegistry.execute`'s `.appFeatureInformation` case
+    // actually reads, with far broader coverage (navigation paths, not just definitions) and no
+    // duplicate content vs. this table. This method/table is kept ONLY because it still has its own
+    // direct unit tests below (`testAppFeatureInfo...`) — retiring it would mean deleting or
+    // rewriting those, which is out of scope for a phase whose explicit brief is additive. Never add
+    // a NEW feature description here; add it to `SpendAIAppKnowledgeCatalog.entries` instead.
 
     struct AppFeatureInfoResult: Sendable, Equatable {
         let found: Bool
@@ -968,3 +1307,4 @@ final class AskSpendSmartToolContextBox: @unchecked Sendable {
         lock.unlock()
     }
 }
+#endif

@@ -1,0 +1,19 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "2UZJX3TEG4.com.scott.financetrack"
+        ],
+        "components": [
+          {
+            "/": "/spendsmart/plaid"
+          },
+          {
+            "/": "/spendsmart/plaid/*"
+          }
+        ]
+      }
+    ]
+  }
+}

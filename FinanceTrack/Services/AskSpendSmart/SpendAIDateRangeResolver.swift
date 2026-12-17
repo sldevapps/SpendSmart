@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// The one place SpendAI turns date wording into a half-open `[start, end)` interval in the LOCAL
@@ -22,6 +24,18 @@ enum SpendAIDateRangeResolver {
     ) -> (DateInterval?, String) {
         if let explicit = explicitDateRange(normalized, now: now, calendar: calendar) {
             return (explicit, describe(explicit, calendar: calendar))
+        }
+
+        // A named month ("in October", "for the month of October", "last March", "February 2028").
+        // After explicit day ranges (which also contain month names) and before the rolling windows.
+        if let named = namedMonthRange(in: normalized, now: now, calendar: calendar) {
+            return named
+        }
+
+        // Years and quarters ("this year", "last year", "year to date", "in 2025", "last quarter",
+        // "Q3 2026"). Before the week/month words so "last quarter" is never read as "this quarter".
+        if let yearly = yearOrQuarterRange(in: normalized, now: now, calendar: calendar) {
+            return yearly
         }
 
         if let span = weekdaySpan(in: normalized) {
@@ -59,6 +73,17 @@ enum SpendAIDateRangeResolver {
         if let days = explicitDayCount(normalized) {
             return (rollingDays(days, endingAt: now, calendar: calendar), "the past \(days) days")
         }
+        // "past 3 months", "last two weeks", "last 2 years": a rolling window ending today, inclusive. The
+        // count is explicit, so this is never a guess; the label says exactly what was used.
+        if let (count, unit) = explicitRollingCount(normalized) {
+            let startOfToday = calendar.startOfDay(for: now)
+            let endExclusive = calendar.date(byAdding: .day, value: 1, to: startOfToday) ?? startOfToday
+            let component: Calendar.Component = unit == "year" ? .year : (unit == "month" ? .month : .weekOfYear)
+            if let back = calendar.date(byAdding: component, value: -count, to: startOfToday),
+               let start = calendar.date(byAdding: .day, value: 1, to: back) {
+                return (DateInterval(start: start, end: endExclusive), "the past \(count) \(unit)\(count == 1 ? "" : "s")")
+            }
+        }
         if containsAny(normalized, ["past week", "last 7 days", "past 7 days"]) {
             return (rollingDays(7, endingAt: now, calendar: calendar), "the past 7 days")
         }
@@ -77,10 +102,166 @@ enum SpendAIDateRangeResolver {
         if normalized.contains("last month") {
             return (DateRangeHelper.lastMonthRange(relativeTo: now, calendar: calendar), "last month")
         }
-        if normalized.contains("quarter") {
+        return (nil, "all time")
+    }
+
+    // MARK: - Years and quarters
+
+    private static let quarterWords: [String: Int] = ["first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4]
+
+    private static func calendarYear(_ year: Int, calendar: Calendar) -> DateInterval? {
+        guard let start = calendar.date(from: DateComponents(year: year, month: 1, day: 1)),
+              let end = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1)) else { return nil }
+        return DateInterval(start: start, end: end)
+    }
+
+    private static func quarter(_ number: Int, of year: Int, calendar: Calendar) -> DateInterval? {
+        guard (1...4).contains(number),
+              let start = calendar.date(from: DateComponents(year: year, month: (number - 1) * 3 + 1, day: 1)),
+              let end = calendar.date(byAdding: .month, value: 3, to: start) else { return nil }
+        return DateInterval(start: start, end: end)
+    }
+
+    /// Year- and quarter-sized periods. Nothing is invented: an explicit year always wins, and a bare
+    /// quarter number ("Q3") with no year means the most recent such quarter that has begun.
+    static func yearOrQuarterRange(in normalized: String, now: Date, calendar: Calendar) -> (DateInterval, String)? {
+        let currentYear = calendar.component(.year, from: now)
+        let currentQuarter = (calendar.component(.month, from: now) - 1) / 3 + 1
+        let whole = NSRange(normalized.startIndex..., in: normalized)
+        func firstGroups(_ pattern: String) -> [String?]? {
+            guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: normalized, range: whole) else { return nil }
+            return (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: normalized).map { String(normalized[$0]) } }
+        }
+
+        // Explicit quarter: "Q3 2026", "q2", "third quarter of 2025", "the 2nd quarter".
+        var quarterNumber: Int?
+        var quarterYear: Int?
+        if let g = firstGroups(#"\bq([1-4])\b(?:\s*(?:of\s+)?(\d{4}))?"#) {
+            quarterNumber = g[1].flatMap { Int($0) }; quarterYear = g[2].flatMap { Int($0) }
+        } else if let g = firstGroups(#"\b(first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter\b(?:\s*(?:of\s+)?(\d{4}))?"#) {
+            quarterNumber = g[1].flatMap { quarterWords[$0] }; quarterYear = g[2].flatMap { Int($0) }
+        }
+        if let number = quarterNumber {
+            let year = quarterYear ?? (number <= currentQuarter ? currentYear : currentYear - 1)
+            if let interval = quarter(number, of: year, calendar: calendar) { return (interval, "Q\(number) \(year)") }
+            return nil
+        }
+
+        if containsAny(normalized, ["last quarter", "previous quarter", "prior quarter", "past quarter"]) {
+            let previous = currentQuarter == 1 ? 4 : currentQuarter - 1
+            let year = currentQuarter == 1 ? currentYear - 1 : currentYear
+            if let interval = quarter(previous, of: year, calendar: calendar) { return (interval, "last quarter") }
+        }
+        if containsAny(normalized, ["this quarter", "current quarter"]) || normalized.range(of: #"\bquarter\b"#, options: .regularExpression) != nil {
             return (DateRangeHelper.quarterRangeContaining(now, calendar: calendar), "this quarter")
         }
-        return (nil, "all time")
+
+        // "year to date", "ytd", "so far this year".
+        if containsAny(normalized, ["year to date", "year-to-date", "ytd", "so far this year", "this year so far", "since january"]) {
+            let startOfYear = calendar.date(from: DateComponents(year: currentYear, month: 1, day: 1)) ?? now
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) ?? now
+            return (DateInterval(start: startOfYear, end: tomorrow), "year to date")
+        }
+        if containsAny(normalized, ["this year", "current year", "this calendar year"]) {
+            return calendarYear(currentYear, calendar: calendar).map { ($0, "this year") }
+        }
+        if containsAny(normalized, ["last year", "previous year", "prior year", "past year"]) && !normalized.contains("last year's") {
+            return calendarYear(currentYear - 1, calendar: calendar).map { ($0, "last year") }
+        }
+        if normalized.contains("last year's") {
+            return calendarYear(currentYear - 1, calendar: calendar).map { ($0, "last year") }
+        }
+
+        // An explicit year needs a lead-in so a check number or an amount ("check 2025") isn't read as one.
+        if let g = firstGroups(#"(?<![\d$#./,-])\b(?:in|for|during|throughout|of|year|during the year)\s+((?:19|20)\d{2})\b(?![\d/.,-]\d)"#),
+           let year = g[1].flatMap({ Int($0) }) {
+            return calendarYear(year, calendar: calendar).map { ($0, String(year)) }
+        }
+        return nil
+    }
+
+    /// Wording that clearly names a period this resolver could not turn into dates — so the caller can
+    /// ask instead of silently answering for all time. Called only after `resolve` returned no range.
+    static func unresolvedPeriodPhrase(_ normalized: String) -> String? {
+        let units = "year|years|quarter|quarters|month|months|week|weeks|day|days|decade|semester|season|summer|winter|spring|fall|autumn|weekend|fortnight|holiday|holidays"
+        let patterns = [
+            #"\b(?:last|past|previous|prior|next|this|current)\s+(?:\d+\s+)?(?:\#(units))\b"#,
+            #"\b\d+\s+(?:\#(units))\s+ago\b"#,
+            #"\bsince\s+[a-z0-9]+"#,
+            #"\bbetween\s+[a-z0-9/]+\s+and\s+[a-z0-9/]+"#,
+            #"\b(?:19|20)\d{2}\b(?=\s*(?:to|through|-)\s*(?:19|20)\d{2})"#,
+            #"\bfiscal\b"#,
+        ]
+        for pattern in patterns {
+            if let range = normalized.range(of: pattern, options: .regularExpression) { return String(normalized[range]) }
+        }
+        return nil
+    }
+
+    // MARK: - Named months
+
+    private static let monthWord = "(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)"
+
+    /// Words that, directly before a month name, make it a period ("in October", "just October",
+    /// "the month of October", "last October"). "may" and "march" are also ordinary English words, so
+    /// they are only ever read as months after one of these lead-ins or with a year.
+    private static let monthLeadIns = "last|this|in|for|during|of|within|just|only|about|throughout"
+
+    /// The whole of a named month as a half-open interval at local start-of-day, labelled "October 2026".
+    ///
+    /// Year rule (nothing is invented): an explicit year wins. Otherwise a bare month means the most
+    /// recent such month that has begun — so "October" asked in October 2026 is October 2026, and
+    /// "December" asked in January 2027 is December 2026. "last <month>" means the most recent one
+    /// strictly BEFORE the current month ("last October" in October 2026 is October 2025); "this
+    /// <month>" means this calendar year's.
+    static func namedMonthRange(in normalized: String, now: Date, calendar: Calendar) -> (DateInterval, String)? {
+        let whole = NSRange(normalized.startIndex..., in: normalized)
+        // A month followed by a day number is a DAY ("october 5"), left to the explicit-date parser.
+        let tail = "\\b\\.?(?:,?\\s+(?:of\\s+)?(\\d{4}))?(?!\\s*\\d)"
+
+        var leadIn: String?
+        var token: String?
+        var yearText: String?
+
+        let led = "\\b(\(monthLeadIns))\\s+(?:the\\s+)?(?:month\\s+of\\s+)?\(monthWord)\(tail)"
+        if let regex = try? NSRegularExpression(pattern: led),
+           let match = regex.firstMatch(in: normalized, range: whole) {
+            func group(_ i: Int) -> String? { Range(match.range(at: i), in: normalized).map { String(normalized[$0]) } }
+            leadIn = group(1); token = group(2); yearText = group(3)
+        } else {
+            let bare = "\\b\(monthWord)\(tail)"
+            if let regex = try? NSRegularExpression(pattern: bare),
+               let match = regex.firstMatch(in: normalized, range: whole) {
+                func group(_ i: Int) -> String? { Range(match.range(at: i), in: normalized).map { String(normalized[$0]) } }
+                token = group(1); yearText = group(2)
+            }
+        }
+        guard let token, let monthIndex = monthPrefixes.firstIndex(where: { token.hasPrefix($0) }) else { return nil }
+        // "may" / "march" with no lead-in and no year are ordinary words.
+        if leadIn == nil, yearText == nil, ["may", "mar", "march"].contains(token) { return nil }
+
+        let month = monthIndex + 1
+        let currentYear = calendar.component(.year, from: now)
+        let currentMonth = calendar.component(.month, from: now)
+        let year: Int
+        if let yearText, let explicit = Int(yearText) {
+            year = explicit
+        } else if leadIn == "last" {
+            year = month < currentMonth ? currentYear : currentYear - 1
+        } else if leadIn == "this" {
+            year = currentYear
+        } else {
+            year = month <= currentMonth ? currentYear : currentYear - 1
+        }
+        guard let start = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+              let end = calendar.date(byAdding: .month, value: 1, to: start) else { return nil }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "MMMM yyyy"
+        return (DateInterval(start: start, end: end), formatter.string(from: start))
     }
 
     private static let monthToken = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
@@ -214,6 +395,21 @@ enum SpendAIDateRangeResolver {
         return Int(normalized[numberRange])
     }
 
+    private static let countWords: [String: Int] = ["one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                                                    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12]
+
+    /// "(past|last) N (weeks|months|years)" where N is a digit string or a number word 1–12 (up to 60 for digits).
+    private static func explicitRollingCount(_ normalized: String) -> (Int, String)? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?:past|last)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(weeks?|months?|years?)\b"#) else { return nil }
+        let range = NSRange(normalized.startIndex..., in: normalized)
+        guard let match = regex.firstMatch(in: normalized, range: range),
+              let n = Range(match.range(at: 1), in: normalized), let u = Range(match.range(at: 2), in: normalized) else { return nil }
+        let token = String(normalized[n])
+        guard let count = Int(token) ?? countWords[token], (1...60).contains(count) else { return nil }
+        var unit = String(normalized[u]); if unit.hasSuffix("s") { unit.removeLast() }
+        return (count, unit)
+    }
+
     /// A rolling `days`-day window ending today, inclusive, half-open in the local calendar.
     static func rollingDays(_ days: Int, endingAt referenceDate: Date, calendar: Calendar) -> DateInterval {
         let startOfToday = calendar.startOfDay(for: referenceDate)
@@ -235,3 +431,4 @@ enum SpendAIDateRangeResolver {
         return first == last ? first : "\(first) through \(last)"
     }
 }
+#endif

@@ -168,12 +168,15 @@ struct AddExpenseView: View {
     private let existingTransaction: FinanceTransaction?
 
     /// Opening "Add Expense" from a specific account's own detail/register screen preselects
-    /// that account. The four option toggles start from that account's own remembered
-    /// preferences for the initial type (`.expense`) if any exist (see
-    /// `TransactionPreferenceStore`), otherwise from the account's `defaultCountsTowardMonthlySpending`
-    /// plus the screen's own plain defaults — the same resolution `applyRememberedPreferences`
-    /// performs on every later account/type change, kept inline here since `init` runs before
-    /// `self` exists and can't call an instance method yet.
+    /// that account. REGISTER TOGGLE PHASE — per Scott's explicit product decision, a register
+    /// entry's Weekly/Monthly toggles now default OFF (never counting until he deliberately turns
+    /// a specific transaction on), superseding `Account.defaultCountsTowardMonthlySpending` for
+    /// this fallback specifically. The general (non-register) dashboard-entry flow is unchanged —
+    /// it still defaults both ON, exactly as it always has. Falls back to these plain defaults only
+    /// when nothing has been remembered yet for this exact account/type pair (see
+    /// `TransactionPreferenceStore`) — the same resolution `applyRememberedPreferences` performs on
+    /// every later account/type change, kept inline here since `init` runs before `self` exists and
+    /// can't call an instance method yet.
     init(preselectedAccount: Account? = nil) {
         isManualAccountEntry = preselectedAccount != nil
         existingTransaction = nil
@@ -182,8 +185,8 @@ struct AddExpenseView: View {
             accountID: preselectedAccount?.id,
             type: .expense,
             fallback: TransactionEntryPreferences(
-                countsTowardWeeklyBudget: true,
-                countsTowardMonthlySpending: preselectedAccount?.defaultCountsTowardMonthlySpending ?? true,
+                countsTowardWeeklyBudget: preselectedAccount == nil,
+                countsTowardMonthlySpending: preselectedAccount == nil,
                 isExcludedFromReports: false,
                 isPending: false
             )
@@ -277,17 +280,18 @@ struct AddExpenseView: View {
     /// Reloads the four toggles for the current `type` and `account` (or `selectedAccount` if
     /// `account` isn't passed) — called whenever either changes, so entering a different
     /// account/type combination always starts from THAT pair's own remembered preferences (see
-    /// `TransactionPreferenceStore.resolvedPreferences`), falling back to the screen's plain
-    /// defaults (weekly on, monthly from the account's own default, excluded off, pending off)
-    /// when nothing has been remembered yet.
+    /// `TransactionPreferenceStore.resolvedPreferences`). REGISTER TOGGLE PHASE — falls back to
+    /// both Weekly/Monthly toggles OFF for a register entry (`resolvedAccount != nil`), ON for the
+    /// general dashboard-entry flow, same as `init(preselectedAccount:)` above — when nothing has
+    /// been remembered yet for this exact account/type pair.
     private func applyRememberedPreferences(type: TransactionType, account: Account? = nil) {
         let resolvedAccount = account ?? selectedAccount
         let resolved = preferenceStore.resolvedPreferences(
             accountID: resolvedAccount?.id,
             type: type,
             fallback: TransactionEntryPreferences(
-                countsTowardWeeklyBudget: true,
-                countsTowardMonthlySpending: resolvedAccount?.defaultCountsTowardMonthlySpending ?? true,
+                countsTowardWeeklyBudget: resolvedAccount == nil,
+                countsTowardMonthlySpending: resolvedAccount == nil,
                 isExcludedFromReports: false,
                 isPending: false
             )

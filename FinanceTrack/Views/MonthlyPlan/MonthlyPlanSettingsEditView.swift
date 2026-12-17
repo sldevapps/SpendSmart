@@ -8,6 +8,9 @@ import SwiftData
 /// backup/legacy migration), but neither has any remaining user-facing control or effect.
 struct MonthlyPlanSettingsEditView: View {
     let settings: MonthlyPlanSettings?
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account a NEWLY created settings row (when
+    /// `settings` is `nil`) belongs to. Never used to reassign an already-existing `settings` row.
+    var account: Account? = nil
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
@@ -22,8 +25,9 @@ struct MonthlyPlanSettingsEditView: View {
     @State private var autosaveStatus: AutosaveStatus = .idle
     @State private var isPresentingDiscardConfirmation = false
 
-    init(settings: MonthlyPlanSettings?) {
+    init(settings: MonthlyPlanSettings?, account: Account? = nil) {
         self.settings = settings
+        self.account = account
         _savingsGoal = State(initialValue: settings?.monthlySavingsGoal)
         _buffer = State(initialValue: settings?.bufferAmount)
         _useRecommendedWeeklyBudget = State(initialValue: settings?.useRecommendedWeeklyBudget ?? false)
@@ -198,7 +202,8 @@ struct MonthlyPlanSettingsEditView: View {
                 monthlySavingsGoal: savingsGoal,
                 bufferAmount: buffer,
                 useRecommendedWeeklyBudget: useRecommendedWeeklyBudget,
-                autoUpdateWeeklyBudgetFromPlan: autoUpdateWeeklyBudgetFromPlan
+                autoUpdateWeeklyBudgetFromPlan: autoUpdateWeeklyBudgetFromPlan,
+                account: account
             )
             modelContext.insert(created)
             createdSettings = created

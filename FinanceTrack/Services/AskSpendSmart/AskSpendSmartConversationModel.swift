@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// Drives ONE Ask SpendSmart conversation/presentation: message history, availability, and
@@ -66,3 +68,4 @@ final class AskSpendSmartConversationModel {
         }
     }
 }
+#endif

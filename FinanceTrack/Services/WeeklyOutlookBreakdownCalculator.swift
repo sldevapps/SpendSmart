@@ -101,9 +101,29 @@ enum WeeklyOutlookBreakdownCalculator {
         var manualAccountNameByKey: [String: String] = [:]
         var plaidAccountByKey: [String: String] = [:]
 
-        // Manual side — SPENDING SPEC: a register entry never counts toward spending, so nothing
-        // register-owned is grouped here (BudgetCalculator.spendingDelta skips it too). Bill Payment
-        // Variance below still keys by register, since it measures planned vs. paid per bill.
+        // Manual side — REGISTER TOGGLE PHASE: a register entry now counts under the exact same
+        // rule `BudgetCalculator.isCounted` itself uses (its own per-entry toggle, off by default),
+        // so this per-account breakdown can never drift from the ring total it exists to trace
+        // back to. `isCounted` already excludes a bill-linked payment (Bill Payment Variance below
+        // measures those separately) and a savings-related transfer.
+        for transaction in eligible {
+            guard transaction.source != .plaid, let account = transaction.account,
+                  transaction.date >= interval.start, transaction.date < interval.end,
+                  BudgetCalculator.isCounted(transaction, includePending: includePending, context: .weekly)
+            else { continue }
+            let delta: Decimal?
+            switch transaction.type {
+            case .expense, .transferWithdrawal: delta = transaction.amount
+            case .refund: delta = -transaction.amount
+            case .income, .transfer, .creditCardPayment, .balanceAdjustment, .transferToSavings, .transferDeposit,
+                 .adjustmentIncrease, .adjustmentDecrease: delta = nil
+            }
+            guard let delta else { continue }
+            let key = "manual:\(account.id.uuidString)"
+            spentByKey[key, default: 0] += delta
+            manualAccountByKey[key] = account.id
+            manualAccountNameByKey[key] = account.name
+        }
 
         // Auto-Tracked (connected account) side — same eligibility
         // BudgetCalculator.autoTrackedDelta applies, grouped by plaidAccountId.

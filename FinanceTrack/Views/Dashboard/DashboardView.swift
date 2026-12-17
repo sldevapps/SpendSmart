@@ -28,6 +28,10 @@ struct DashboardView: View {
     /// merges rows itself — only that screen's own explicit `.onAppear`/mutation call sites do.
     @Query(sort: \QuickStatsSettings.id) private var quickStatsSettingsList: [QuickStatsSettings]
     @State private var isPresentingQuickStatsConfiguration = false
+    /// Guards against overlapping launch/foreground sync passes — see `runLaunchSyncs()`.
+    @State private var isRunningLaunchSyncs = false
+    /// Per-redraw memo for the few values that scan the whole history and are read several times — see `DashboardPassCache`.
+    @State private var passCache = DashboardPassCache()
 
     @Environment(PrivacyModeManager.self) private var privacyMode
     @Environment(PlaidConnectionManager.self) private var plaidConnection
@@ -189,7 +193,7 @@ struct DashboardView: View {
     }
 
     private var spentThisWeek: Decimal {
-        BudgetCalculator.weeklyActualSpending(transactions, in: weekInterval, includePending: includePending, autoTrackedAccountIds: autoTrackedAccountIds, excludedTransactionIDs: excludedTransactionIDs, savingsPlaidAccountIds: savingsPlaidAccountIds)
+        passCache.spentThisWeek { BudgetCalculator.weeklyActualSpending(transactions, in: weekInterval, includePending: includePending, autoTrackedAccountIds: autoTrackedAccountIds, excludedTransactionIDs: excludedTransactionIDs, savingsPlaidAccountIds: savingsPlaidAccountIds) }
     }
 
     private var spentThisMonth: Decimal {
@@ -220,12 +224,14 @@ struct DashboardView: View {
     /// Everything saved this month: savings added by hand, plus register Transfer To Savings and
     /// deposits into savings, minus transfers back to checking.
     private var savedThisMonth: Decimal {
-        SavedViaTransferCalculator.totalSavedThisMonth(
-            entries: savingsEntries,
-            transactions: transactions,
-            in: monthInterval,
-            savingsPlaidAccountIds: savingsPlaidAccountIds
-        )
+        passCache.savedThisMonth {
+            SavedViaTransferCalculator.totalSavedThisMonth(
+                entries: savingsEntries,
+                transactions: transactions,
+                in: monthInterval,
+                savingsPlaidAccountIds: savingsPlaidAccountIds
+            )
+        }
     }
 
     private var totalSavingsToDate: Decimal {
@@ -326,12 +332,34 @@ struct DashboardView: View {
         ScheduledTransferPostingService.postDueTransfers(scheduledTransfers, modelContext: modelContext, savingsPlaidAccountIds: savingsPlaidAccountIds)
     }
 
+    /// Everything the Dashboard does in the background when it appears or returns to the foreground, in a
+    /// fixed order. A return to the foreground while a pass is still running adds nothing (the running
+    /// pass is already doing exactly this), so passes can no longer pile up on top of each other.
+    private func runLaunchSyncs() async {
+        guard !isRunningLaunchSyncs else { return }
+        isRunningLaunchSyncs = true
+        defer { isRunningLaunchSyncs = false }
+        guard !Task.isCancelled else { return }
+        await Task.yield()
+        guard !Task.isCancelled else { return }
+        postDueScheduledTransfersIfNeeded()
+        await Task.yield()
+        await syncSavingsSummaryIfNeeded()          // pushes BOTH the savings and the Saved-via-Transfer summaries
+        await Task.yield()
+        await syncDashboardSummaryIfNeeded()
+        await Task.yield()
+        await pullSyncedTransactionsForConnectedAccountsIfNeeded()
+    }
+
     private func pullSyncedTransactionsForConnectedAccountsIfNeeded() async {
         guard !Task.isCancelled else { return }
         await Task.yield()
         guard !Task.isCancelled else { return }
         for connection in plaidConnection.connections where !connection.requiresReauth {
             guard !Task.isCancelled else { return }
+            // A connection synced in the last couple of minutes cannot have anything new worth a pull — and
+            // every pull imports on the main thread and redraws this screen.
+            guard PlaidPullThrottle.shouldPull(lastSyncedAt: connection.lastSyncedAt) else { continue }
             do {
                 try await plaidConnection.pullSyncedTransactions(connectionId: connection.id, context: modelContext)
             } catch {
@@ -342,19 +370,11 @@ struct DashboardView: View {
         }
     }
 
-    /// SAVED VIA TRANSFER SHARING — reconciles the server's Saved-via-Transfer aggregate whenever
-    /// this Primary's Dashboard loads/returns to the foreground, mirroring
-    /// `syncSavingsSummaryIfNeeded`'s own trigger/no-op-for-Secondary/teardown-safety posture
-    /// exactly (see that method's own header for the two crash-fix races this same guard sequence
-    /// protects against). Computed from the FULL local `transactions` collection —
-    /// `SavedViaTransferCalculator` itself filters to `.transferToSavings` entries only.
-    private func syncSavedViaTransferSummaryIfNeeded() async {
-        guard !Task.isCancelled else { return }
-        await Task.yield()
-        guard !Task.isCancelled else { return }
-        guard !isSecondary else { return }
-        await SavingsSummarySyncService.syncAll(context: modelContext, connections: plaidConnection.connections)
-    }
+    // The Saved-via-Transfer aggregate is NOT pushed by a separate function: `SavingsSummarySyncService.syncAll`
+    // (called from `syncSavingsSummaryIfNeeded`) pushes both the savings summary and the Saved-via-Transfer
+    // summary. A second function used to call the identical `syncAll`, which doubled the main-thread work
+    // and the network calls on every launch and foreground return for no additional effect.
+
 
     /// USER B DASHBOARD PARITY — pushes this Primary's own authoritative Dashboard aggregate
     /// whenever the Dashboard loads/returns to the foreground, mirroring
@@ -388,12 +408,14 @@ struct DashboardView: View {
         // `monthlyPlanSummary` computation here is correct and cheap, unlike the body-render path
         // this same value is snapshotted for elsewhere in this file (see that snapshot's own
         // PERFORMANCE comment).
+        // Outside `body`, so nothing has reset the per-redraw memo since the data may have changed.
+        passCache.reset()
         let summary = monthlyPlanSummary
         await PrimaryDashboardSummarySyncService.sync(
             transactions: transactions,
             incomeSources: incomeSources,
             recurringExpenses: recurringExpenses,
-            planSettings: monthlyPlanSettingsList.first,
+            planSettings: primaryPlanSettings,
             authoritativeWeeklyLimit: weeklyLimit(summary: summary),
             monthlyOutlookBudgeted: plannedMonthlySpendingForOutlook(summary: summary),
             currentWeekIndex: currentWeekComparisonIndexForUpload(summary: summary),
@@ -411,8 +433,17 @@ struct DashboardView: View {
     /// Every selectable Recent Activity source — one per connected Plaid account actually
     /// referenced by a locally stored transaction, plus Manual Transactions. See
     /// `ActivityTabPresenter` for why this reads only persisted state, never Plaid.
+    ///
+    /// ACCOUNT VIEW ORDER PHASE — presented in Scott's preferred order (`FavoritesSettings.
+    /// orderedAccountKeys`) when he has set one; with no explicit preference this is unchanged from
+    /// `ActivityTabPresenter.tabs`'s own canonical order. Presentation only — never affects which
+    /// transactions count toward any total, only which order the chips render in.
     private var activityTabs: [ActivityTab] {
-        ActivityTabPresenter.tabs(transactions: transactions, connections: plaidConnection.connections)
+        passCache.activityTabs {
+            let tabs = ActivityTabPresenter.tabs(transactions: transactions, connections: plaidConnection.connections)
+            let preferredKeys = favoritesSettingsList.first?.orderedAccountKeys ?? []
+            return AccountViewOrderResolver.ordered(tabs, preferredKeys: preferredKeys, key: \.id)
+        }
     }
 
     /// Same fallback pattern as `effectiveWeekIndex` below: `selectedActivityTab` is nil until the
@@ -444,6 +475,26 @@ struct DashboardView: View {
         transaction.account?.showsInRecentActivity ?? true
     }
 
+    /// DASHBOARD PRIMARY PLAN FIX — with `MonthlyPlanSettings` now per Manual Account,
+    /// `monthlyPlanSettingsList.first` was an arbitrary, unsorted `@Query` row, not a deterministic
+    /// choice. This resolves the SAME account `AccountSettingsView`'s Budget Settings section
+    /// already uses (`MonthlyPlanAccountMigrationService.primaryAccount`, the earliest-created
+    /// non-archived, non-credit-card Manual Account) — never a second, competing resolution rule.
+    /// With only one Manual Account this is exactly that account, so single-account behavior is
+    /// completely unchanged.
+    private var primaryAccount: Account? {
+        MonthlyPlanAccountMigrationService.primaryAccount(in: manualAccounts)
+    }
+
+    /// The primary account's own `MonthlyPlanSettings` row (goal/buffer/override), or `nil` if none
+    /// exists yet — never an arbitrary row from a different account. `goal`/`buffer`/`override` are
+    /// inherently single-plan values (Monthly Outlook has no combined-across-accounts concept — see
+    /// this file's own multi-account Dashboard rules), so resolving to one deterministic plan,
+    /// rather than summing across plans, is correct, not a stopgap.
+    private var primaryPlanSettings: MonthlyPlanSettings? {
+        monthlyPlanSettingsList.first { $0.account?.id == primaryAccount?.id }
+    }
+
     /// Everything needed for the Monthly Outlook and Week-by-Week sections, computed once via
     /// the shared `MonthlyPlanCalculator` — never reimplemented here. Only status-level fields
     /// (projected savings, status, recommended limit, week-by-week comparisons) are ever read
@@ -454,7 +505,7 @@ struct DashboardView: View {
             month: monthInterval,
             incomeSources: incomeSources,
             recurringExpenses: recurringExpenses,
-            planSettings: monthlyPlanSettingsList.first,
+            planSettings: primaryPlanSettings,
             // CRASH FIX — must NOT be `weeklyLimit`: `weeklyLimit` now equals
             // `plannedWeeklySpendingForOutlook`, which reads `monthlyPlanSummary.
             // flexibleSpendingAvailable` — passing `weeklyLimit` here created a direct evaluation
@@ -498,7 +549,7 @@ struct DashboardView: View {
     /// `override > 0` condition exactly (never a bare `!= nil` check), same rule
     /// `MonthlyPlanView.isPlannedWeeklySpendingCustom` uses.
     private var isPlannedWeeklySpendingCustomForOutlook: Bool {
-        (monthlyPlanSettingsList.first?.plannedWeeklySpendingOverride ?? 0) > 0
+        (primaryPlanSettings?.plannedWeeklySpendingOverride ?? 0) > 0
     }
 
     // MARK: - FIXED BILLS FORMULA UNIFICATION
@@ -550,16 +601,23 @@ struct DashboardView: View {
     /// planned this month ⇒ this equals `correctedPlannedFlexibleSpendingAvailableForOutlook`
     /// exactly, matching Monthly Plan's own displayed figure.
     private func correctedFlexibleSpendingAvailableForOutlook(summary: MonthlyPlanCalculator.Summary) -> Decimal {
-        correctedPlannedFlexibleSpendingAvailableForOutlook(summary: summary) + MonthlyPlanCalculator.billPaymentVariance(
-            recurringExpenses: recurringExpenses,
-            transactions: transactions,
-            in: monthInterval
-        )
+        correctedPlannedFlexibleSpendingAvailableForOutlook(summary: summary) + billPaymentVarianceThisMonth
+    }
+
+    /// Scans the whole history and was read about 14 times per redraw; memoized per redraw like the other heavy values.
+    private var billPaymentVarianceThisMonth: Decimal {
+        passCache.billPaymentVariance {
+            MonthlyPlanCalculator.billPaymentVariance(
+                recurringExpenses: recurringExpenses,
+                transactions: transactions,
+                in: monthInterval
+            )
+        }
     }
 
     private func plannedWeeklySpendingForOutlook(summary: MonthlyPlanCalculator.Summary) -> Decimal {
         MonthlyPlanCalculator.effectivePlannedWeeklySpending(
-            override: monthlyPlanSettingsList.first?.plannedWeeklySpendingOverride,
+            override: primaryPlanSettings?.plannedWeeklySpendingOverride,
             flexibleSpendingAvailable: correctedFlexibleSpendingAvailableForOutlook(summary: summary)
         )
     }
@@ -612,6 +670,8 @@ struct DashboardView: View {
         // PERFORMANCE comment for the root-cause explanation. Refresh behavior is unchanged: this
         // is still recomputed fresh on every single redraw, exactly as before — only the
         // WITHIN-one-redraw repetition is removed, not when/how often it recomputes.
+        // Start of a redraw: values memoized for the previous redraw must never be reused.
+        passCache.reset()
         let summary = monthlyPlanSummary
         return NavigationStack {
             ScrollView {
@@ -663,32 +723,18 @@ struct DashboardView: View {
             .sheet(isPresented: $isPresentingExcludeTransactionsPicker) {
                 ExcludeTransactionsView()
             }
+            // ONE launch pass, in order, instead of five tasks all starting at once. They all run on the main
+            // thread, so five overlapping bursts competed with the first frames; one after another each
+            // finishes before the next starts, with a yield between so the screen can draw.
             .task {
-                await syncSavingsSummaryIfNeeded()
-            }
-            .task {
-                await syncDashboardSummaryIfNeeded()
-            }
-            .task {
-                await syncSavedViaTransferSummaryIfNeeded()
-            }
-            .task {
-                await pullSyncedTransactionsForConnectedAccountsIfNeeded()
-            }
-            .task {
-                postDueScheduledTransfersIfNeeded()
+                await runLaunchSyncs()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
-                    Task { await syncSavingsSummaryIfNeeded() }
-                    Task { await syncDashboardSummaryIfNeeded() }
-                    Task { await syncSavedViaTransferSummaryIfNeeded() }
-                    Task { await pullSyncedTransactionsForConnectedAccountsIfNeeded() }
-                    postDueScheduledTransfersIfNeeded()
+                    Task { await runLaunchSyncs() }
                     // SHARED USER REFRESH PARITY — re-pulls the Secondary's own shared Dashboard
-                    // aggregate on foreground-return, same trigger the Primary's own push above
-                    // already uses. A no-op for a Primary (`secondaryOutlookPrimaryUserId` is nil,
-                    // same as `loadDashboardSummaryIfNeeded`'s own existing `.task(id:)` call
+                    // aggregate on foreground-return. A no-op for a Primary (`secondaryOutlookPrimaryUserId`
+                    // is nil, same as `loadDashboardSummaryIfNeeded`'s own existing `.task(id:)` call
                     // already handles) — never touches what a Primary's own Dashboard displays.
                     Task { await loadDashboardSummaryIfNeeded() }
                 }
@@ -867,7 +913,11 @@ struct DashboardView: View {
         case .connectedAccounts: ConnectedAccountsView()
         case .accountSharing: AccountRelatedOptionsView()
         case .backup: DataBackupView()
+        #if DEBUG
         case .insights: AskSpendSmartView(screenContext: .dashboard)
+        #else
+        case .insights: EmptyView()   // SpendAI is not part of Release builds; this favorite is also filtered out (see FavoritesSettings).
+        #endif
         // SETTINGS ORGANIZATION PHASE — Profile/Account route to their own canonical destination
         // screens (same views `Settings ▸ Profile`/`Settings ▸ Account` open — no duplicate
         // implementation). Tools has no destination screen of its own, so it opens the canonical
@@ -1301,31 +1351,97 @@ struct DashboardView: View {
     /// transactions also already appear in the normal Activity/Expenses screen alongside owned
     /// transactions (see `ExpenseListView`'s shared-activity composition) — exactly mirroring how
     /// an owned account's transactions are only ever browsed there, never via a Dashboard tap.
+    /// CONNECTED ACCOUNTS COLLAPSIBLE PHASE — read-only projection, matching `favoriteDestinations`'s
+    /// own "no passive write during render" rule: merely showing the Dashboard must never write to
+    /// `FavoritesSettings`. Defaults to `true` (expanded) for every existing row/user, preserving
+    /// today's exact appearance until Scott explicitly collapses it.
+    private var isConnectedAccountsExpanded: Bool {
+        favoritesSettingsList.first?.isConnectedAccountsExpanded ?? true
+    }
+
+    /// CONNECTED ACCOUNTS COLLAPSIBLE PHASE — the one explicit, user-visible-context mutation this
+    /// toggle ever performs: a deliberate tap on the Connected Accounts header, never a passive
+    /// render side effect. Same established call shape as `selectCheckingRegisterAccount`'s own
+    /// "the one place this screen is allowed to write" pattern.
+    private func toggleConnectedAccountsExpanded() {
+        let record = FavoritesSettings.resolveCanonicalRecord(existing: favoritesSettingsList, in: modelContext)
+        record.setConnectedAccountsExpanded(!isConnectedAccountsExpanded)
+        try? modelContext.save()
+    }
+
     @ViewBuilder
     private var connectedAccountsSection: some View {
         let displays = connectedAccountBalanceDisplays + sharedConnectedAccountDisplays
         if !displays.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                DashboardSectionHeader(title: "Connected Accounts")
-                CardBackground {
-                    VStack(spacing: Theme.Spacing.sm) {
-                        ForEach(Array(displays.enumerated()), id: \.element.id) { index, display in
-                            ConnectedAccountBalanceRow(
-                                display: display,
-                                isPrivacyModeEnabled: privacyMode.isEnabled,
-                                isRefreshing: refreshingAccountKeys.contains(display.id),
-                                isRateLimited: rateLimitedAccountKeys.contains(display.id),
-                                onRefresh: connectedAccountBalanceDisplays.contains(display) ? { refreshConnectedAccount(display) } : nil
-                            )
-                            if index < displays.count - 1 {
-                                Divider().overlay(Theme.cardStroke)
+                connectedAccountsHeader
+                if isConnectedAccountsExpanded {
+                    CardBackground {
+                        VStack(spacing: Theme.Spacing.sm) {
+                            ForEach(Array(displays.enumerated()), id: \.element.id) { index, display in
+                                ConnectedAccountBalanceRow(
+                                    display: display,
+                                    isPrivacyModeEnabled: privacyMode.isEnabled,
+                                    isRefreshing: refreshingAccountKeys.contains(display.id),
+                                    isRateLimited: rateLimitedAccountKeys.contains(display.id),
+                                    onRefresh: connectedAccountBalanceDisplays.contains(display) ? { refreshConnectedAccount(display) } : nil
+                                )
+                                if index < displays.count - 1 {
+                                    Divider().overlay(Theme.cardStroke)
+                                }
                             }
                         }
                     }
+                    .padding(.horizontal, Theme.Spacing.lg)
                 }
-                .padding(.horizontal, Theme.Spacing.lg)
             }
+            // Same "animate a SwiftData-query-derived value" pattern `favoriteDestinations` already
+            // uses above (`.animation(value:)` on the container, never `withAnimation` wrapping the
+            // mutation itself, since the state change arrives via `@Query` observation, not a direct
+            // `@State` set) — subtle ease-in/out only, never a spring, matching this file's existing
+            // convention and Scott's explicit "no bounce, no layout thrashing" instruction.
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isConnectedAccountsExpanded)
         }
+    }
+
+    /// CONNECTED ACCOUNTS COLLAPSIBLE PHASE — mirrors `DashboardSectionHeader`'s exact title font/
+    /// horizontal padding (so "Connected Accounts" stays aligned with every sibling Dashboard
+    /// section header — "Recent Activity", "Monthly Outlook", "Week-by-Week" — none of which this
+    /// phase touches), rendered as ONE full-width tappable button using the same proven
+    /// full-row-button + rotating-chevron + combined-accessibility-element interaction pattern
+    /// `SettingsCollapsibleSection` already established elsewhere in this app (Settings' Tools
+    /// subsections). Deliberately NOT reusing `SettingsCollapsibleSection` itself: its non-major-
+    /// section presentation adds an extra leading indent (a "this is a child of Tools" visual cue
+    /// that does not apply on the Dashboard) which would shift this header out of alignment with its
+    /// siblings — reusing the INTERACTION PATTERN while keeping `DashboardSectionHeader`'s exact
+    /// visual shape is what "do not force reuse if it changes the approved Dashboard appearance"
+    /// calls for here. `chevron.right` at 0° (collapsed, "›") rotating to 90° (expanded, "⌄") is the
+    /// same rotation `SettingsCollapsibleSection` uses, so the disclosure convention itself IS reused
+    /// unchanged, only the surrounding chrome differs.
+    private var connectedAccountsHeader: some View {
+        Button {
+            toggleConnectedAccountsExpanded()
+        } label: {
+            HStack {
+                Text("Connected Accounts")
+                    .font(Theme.headlineFont)
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .rotationEffect(.degrees(isConnectedAccountsExpanded ? 90 : 0))
+            }
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Connected Accounts")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isConnectedAccountsExpanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(isConnectedAccountsExpanded ? "Double tap to collapse" : "Double tap to expand")
     }
 
     /// Fires exactly one account's server-rate-limited manual refresh via

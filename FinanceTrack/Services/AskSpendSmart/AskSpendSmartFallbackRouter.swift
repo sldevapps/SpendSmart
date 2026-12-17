@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// RUNTIME RELIABILITY PHASE — the "high-confidence deterministic fallback router" this feature's
@@ -83,6 +85,7 @@ enum AskSpendSmartFallbackRouter {
     private static func matchOperationKeyword(_ normalized: String) -> Operation? {
         let hasCount = normalized.contains("how many") || normalized.contains("number of") || normalized.contains("count")
         let hasList = normalized.contains("list") || normalized.contains("show me") || normalized.contains("show my")
+            || normalized.contains("show them") || normalized.contains("show those")
             || normalized.contains("which transaction") || normalized.contains("what transaction")
             || normalized.contains("what are") || normalized.contains("what were")
             || normalized.contains("break down") || normalized.contains("breakdown") || normalized.contains("itemize")
@@ -215,7 +218,8 @@ enum AskSpendSmartFallbackRouter {
         now: Date,
         calendar: Calendar = .current,
         followUp: SpendAIFollowUpContext? = nil,
-        weekStartsOnSunday: Bool = true
+        weekStartsOnSunday: Bool = true,
+        screenContext: AskSpendSmartScreenContext? = nil
     ) -> SpendAIQueryPlan? {
         let normalized = text.lowercased()
 
@@ -224,33 +228,56 @@ enum AskSpendSmartFallbackRouter {
         // wording. It is never turned into a merchant or amount search.
         if let followUp, followUp.domain == .transactions,
            !matchesBudgetExclusionsDomain(normalized),
-           isTransactionChallenge(normalized) || SpendAIDateRangeResolver.containsWeekdaySpan(normalized) {
+           isTransactionChallenge(normalized) || SpendAIDateRangeResolver.containsWeekdaySpan(normalized),
+           // "Are you sure I saved $800?" names Savings — a different topic, which wins.
+           (routeFresh(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, screenContext: screenContext)?.domain ?? .transactions) == .transactions {
             let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, priorRange: followUp.dateRange)
+            // A challenge ("are you sure?") re-asks the SAME question — same operation (count stays a
+            // count), same filters — it never turns into a different one.
             return SpendAIQueryPlan(
                 domain: .transactions,
-                operation: .all,
+                operation: followUp.operation ?? .all,
                 dateRange: range ?? followUp.dateRange,
-                dateRangeLabel: range != nil ? label : followUp.dateRangeLabel
+                dateRangeLabel: range != nil ? label : followUp.dateRangeLabel,
+                accountFilter: followUp.accountFilter,
+                merchantFilter: followUp.merchantFilter,
+                categoryFilter: followUp.categoryFilter,
+                pendingFilter: followUp.pendingFilter,
+                direction: followUp.direction
             )
         }
 
-        // Follow-ups ("what was the total?", "how much are they?") with no domain wording of
-        // their own inherit the PRIOR domain/date range — Phase L's own explicit requirement.
-        if let followUp, !mentionsAnyDomain(normalized) {
-            let operation = parseOperation(normalized)
-            return SpendAIQueryPlan(
-                domain: followUp.domain,
-                operation: generalizedOperation(from: operation, domain: followUp.domain),
-                dateRange: followUp.dateRange,
-                dateRangeLabel: followUp.dateRangeLabel
-            )
-        }
+        // PRECEDENCE: the CURRENT message is understood FIRST. If it names its own feature or financial
+        // topic, that topic wins outright and nothing is inherited (so incompatible filters cannot
+        // follow it). Only a message that is genuinely underspecified inherits the previous context.
+        let fresh = routeFresh(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, screenContext: screenContext)
+        guard let followUp else { return fresh }
+        return resolveAgainstContext(fresh: fresh, normalized: normalized, followUp: followUp, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
+    }
 
-        // "What does X do"/"what is X"/"explain X" for a KNOWN FEATURE NAME is checked before
-        // Budget Exclusions' own bare "exclusion"/"excluded" match, so "what does Budget
-        // Exclusions do" routes to App Feature Information, not the Budget Exclusions DATA domain.
-        if containsAny(normalized, ["what does", "what is", "explain"]), let topic = matchFeatureTopicKeyword(normalized) {
-            return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: topic)
+    /// Routes a message on its OWN wording alone — no conversation context. This is the original
+    /// ordered keyword chain, unchanged in order; it used to sit below the follow-up branches, which is
+    /// why a new feature question ("where do I change my favorites") could be absorbed by them.
+    private static func routeFresh(
+        _ normalized: String,
+        now: Date,
+        calendar: Calendar,
+        weekStartsOnSunday: Bool,
+        screenContext: AskSpendSmartScreenContext?
+    ) -> SpendAIQueryPlan? {
+        // SPENDAI APP KNOWLEDGE PHASE — "where do I find X"/"how do I do X" (navigation) and "what
+        // does X mean"/"what is X"/"explain X"/"why does X" (definition) are both checked here,
+        // BEFORE every data-domain check below — exactly the same reasoning the pre-existing "what
+        // does Budget Exclusions do" check already established (a feature-knowledge question about
+        // a domain's NAME must never be misrouted to that domain's own DATA lookup). Deliberately
+        // requires the question to START WITH a recognized trigger phrase (never a bare `contains`
+        // anywhere in the sentence) — see `matchAppKnowledgeIntent`'s own header for why this is
+        // what keeps "What is my checking balance?" (financial) from colliding with "What does
+        // Current Balance mean?" (app knowledge), and "How much did I save?"/"How many transactions
+        // did I have?" (financial "how much"/"how many") from ever being mistaken for "how do
+        // I"/"how can I" (navigation).
+        if let plan = matchAppKnowledge(normalized, screenContext: screenContext) {
+            return plan
         }
 
         if matchesBudgetExclusionsDomain(normalized) {
@@ -281,23 +308,49 @@ enum AskSpendSmartFallbackRouter {
         // "Monthly Plan"-flavored phrasing is checked BEFORE the generic Bills keyword, so "how
         // much can I spend this month after bills and savings" (a Monthly Plan question that
         // happens to mention "bills") isn't misrouted to the Bills domain.
-        if containsAny(normalized, ["monthly plan", "flexible spending", "after bills", "monthly remaining", "what can i spend this month", "left to spend"]) {
-            return SpendAIQueryPlan(domain: .monthlyPlan, operation: .summary)
+        // PER-ACCOUNT MONTHLY PLAN PHASE — a named account ("Checking"/"Savings"/etc.) is a SCOPE
+        // on the Monthly Plan/Bills question, never a domain change (same domain-vs-scope
+        // precedent the transaction-query phase established) — `SpendAIDataRegistry` resolves it
+        // against the user's real Manual Accounts and asks for clarification if it's still
+        // ambiguous, rather than the router guessing.
+        // The generic month phrasings below ("left this month", "monthly income"…) are Monthly Plan questions
+        // ONLY when the question is not explicitly about bills: "what bills do I still have left this month?"
+        // is a Bills question, and the word "bill" decides it. The original, bill-aware phrases (e.g. "after
+        // bills") are unaffected.
+        let genericMonthlyPlanPhrases = ["monthly spending", "monthly income", "my income", "left this month", "remaining this month"]
+        if containsAny(normalized, ["monthly plan", "flexible spending", "after bills", "monthly remaining", "what can i spend this month", "left to spend"])
+            || (!normalized.contains("bill") && containsAny(normalized, genericMonthlyPlanPhrases)) {
+            return SpendAIQueryPlan(domain: .monthlyPlan, operation: .summary, accountFilter: extractAccountName(normalized))
         }
 
         if containsAny(normalized, ["bill", "pay bills"]) {
-            return SpendAIQueryPlan(domain: .bills, operation: .status)
+            return SpendAIQueryPlan(domain: .bills, operation: .status, accountFilter: extractAccountName(normalized))
         }
 
-        if containsAny(normalized, ["saving", "save more", "remaining to save", "need to save", "to save"]) {
-            return SpendAIQueryPlan(domain: .savings, operation: .status)
+        // "What's the balance of my House Savings account?" asks about an ACCOUNT, not the savings
+        // totals — checked before the savings wording below, which would otherwise take it.
+        if normalized.contains("balance"), !normalized.contains("transaction") {
+            if containsAny(normalized, ["register", "manual"]) {
+                return SpendAIQueryPlan(domain: .manualAccounts, operation: .status, accountFilter: extractAccountName(normalized))
+            }
+            return SpendAIQueryPlan(domain: .connectedAccounts, operation: .status, accountFilter: extractAccountName(normalized))
+        }
+
+        if containsAny(normalized, ["saving", "saved", "save more", "remaining to save", "need to save", "to save"]) {
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
+            return SpendAIQueryPlan(domain: .savings, operation: .status, dateRange: range, dateRangeLabel: label)
         }
 
         if normalized.contains("quick stat") || containsAny(normalized, ["planned versus actual", "planned vs actual", "planned and actual", "spending summary"]) {
             return SpendAIQueryPlan(domain: .quickStats, operation: .summary)
         }
 
-        if normalized.contains("spent on"), let category = extractAfter(normalized, phrase: "spent on") {
+        // "spend on" is as common as "spent on" ("how much did I spend on groceries?"), and used to fall
+        // through to an UNFILTERED all-time transaction total. A date word after "on" ("what did I spend
+        // on Monday") is a period, not a category.
+        if let category = extractAfterAny(normalized, phrases: ["spent on", "spend on", "spending on"]),
+           extractAccountName(category) == nil,
+           !looksLikeDatePhrase(category, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday) {
             let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(domain: .categories, operation: .summary, dateRange: range, dateRangeLabel: label, categoryFilter: category)
         }
@@ -306,11 +359,14 @@ enum AskSpendSmartFallbackRouter {
             return SpendAIQueryPlan(domain: .categories, operation: .summary, dateRange: range, dateRangeLabel: label)
         }
 
-        if containsAny(normalized, ["this week", "weekly budget", "spent this week", "remaining this week", "over budget"]) {
+        if containsAny(normalized, [
+            "this week", "weekly budget", "spent this week", "remaining this week", "over budget",
+            "weekly limit", "weekly spending", "over my limit", "under my limit", "am i over", "weekly remaining",
+        ]), followUpFreeWeeklyAsk(normalized) {
             return SpendAIQueryPlan(domain: .weekly, operation: .status)
         }
 
-        if normalized.contains("spent at"), let merchant = extractAfter(normalized, phrase: "spent at") {
+        if let merchant = extractAfterAny(normalized, phrases: ["spent at", "spend at", "spending at"]) {
             let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
             return SpendAIQueryPlan(domain: .transactions, operation: .search, dateRange: range, dateRangeLabel: label, merchantFilter: merchant)
         }
@@ -344,6 +400,115 @@ enum AskSpendSmartFallbackRouter {
         return nil
     }
 
+    // MARK: - Conversation context (applied only AFTER the current message has been routed on its own)
+
+    /// A message that depends on the previous one: pronouns and referring phrases. Explicit topic
+    /// detection (`routeFresh`) is the primary safeguard; this only decides whether a message that
+    /// shares its topic with the previous question may borrow the rest of that question.
+    static func isContextDependent(_ text: String) -> Bool {
+        let core = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "?.! "))
+        guard !core.isEmpty else { return false }
+        let padded = " " + core + " "
+        let phrases = [
+            " those ", " them ", " they ", " what about ", " how about ", " the same ", " which one ", " which was ",
+            " are you sure ", " recheck ", " re-check ", " check again ", " double check ", " double-check ",
+            " that amount ", " that total ", " this amount ", " that one ", " the previous ", " you're saying ",
+            " you are saying ", " is that right ", " is that correct ",
+        ]
+        if phrases.contains(where: { padded.contains($0) }) { return true }
+        // "What does it do?" / "Is it free?" — a short message with "it" points at the last subject. (Only
+        // reached when the message named no topic of its own, or shares the previous one.)
+        let words = core.split(separator: " ")
+        if words.count <= 6, words.contains("it") { return true }
+        let last = words.last.map(String.init) ?? ""
+        return ["it", "one", "ones", "them", "those", "there", "that"].contains(last)
+    }
+
+    private static func resolveAgainstContext(
+        fresh: SpendAIQueryPlan?,
+        normalized: String,
+        followUp: SpendAIFollowUpContext,
+        now: Date,
+        calendar: Calendar,
+        weekStartsOnSunday: Bool
+    ) -> SpendAIQueryPlan? {
+        let contextual = isContextDependent(normalized)
+
+        if let fresh {
+            // The message named its own topic. A different domain is a NEW conversation topic: return the
+            // plan exactly as parsed (no inherited topic, merchant, category, account or period). Only a
+            // context-dependent message about the SAME domain ("what did those transactions total?")
+            // fills the gaps it left from the previous question.
+            guard contextual, fresh.domain == followUp.domain else { return fresh }
+            return fillingGaps(of: fresh, from: followUp)
+        }
+
+        // Nothing explicit in this message — inherit only if it genuinely is underspecified.
+        let isBarePeriod = normalized.split(separator: " ").count <= 4
+        if normalized.hasPrefix("what about ") || normalized.hasPrefix("how about ") || isBarePeriod,
+           [.transactions, .categories, .budgetExclusions, .savings].contains(followUp.domain) {
+            let (range, label) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, priorRange: followUp.dateRange)
+            if let range {
+                return SpendAIQueryPlan(
+                    domain: followUp.domain, operation: followUp.operation ?? .both, dateRange: range, dateRangeLabel: label,
+                    accountFilter: followUp.accountFilter, merchantFilter: followUp.merchantFilter, categoryFilter: followUp.categoryFilter,
+                    pendingFilter: followUp.pendingFilter, direction: followUp.direction
+                )
+            }
+        }
+
+        // "How do I add one?" right after a "Where do I add categories?" answer stays on that feature.
+        if followUp.domain == .appFeatureInformation,
+           let topic = followUp.featureTopic, topic != SpendAIAppKnowledgeCatalog.ambiguousThisSentinel,
+           let intent = pronounAppKnowledgeFollowUpIntent(normalized) {
+            return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: topic, appKnowledgeIntent: intent)
+        }
+
+        // A topic-free message that names an account ("which were on wells fargo", or a bare "Everyday
+        // Checking" answering "which account?") narrows the previous question — but only for domains
+        // that actually honor an account filter.
+        let accountScoped: Set<SpendAIDomain> = [.transactions, .connectedAccounts, .manualAccounts, .monthlyPlan, .bills]
+        let accountReply: String? = {
+            guard accountScoped.contains(followUp.domain) else { return nil }
+            if [.monthlyPlan, .bills].contains(followUp.domain) { return extractAccountName(normalized) ?? shortReply(normalized) }
+            return extractAccountName(normalized)
+        }()
+        let hasOperationWord = matchOperationKeyword(normalized) != nil || extractExtremum(normalized) != nil
+        guard contextual || hasOperationWord || accountReply != nil else { return nil }
+
+        // The CURRENT message's operation wins; the previous one is not kept.
+        let operation = extractExtremum(normalized) ?? generalizedOperation(from: parseOperation(normalized), domain: followUp.domain)
+        return SpendAIQueryPlan(
+            domain: followUp.domain,
+            operation: operation,
+            dateRange: followUp.dateRange,
+            dateRangeLabel: followUp.dateRangeLabel,
+            accountFilter: accountReply ?? followUp.accountFilter,
+            merchantFilter: followUp.merchantFilter,
+            categoryFilter: followUp.categoryFilter,
+            pendingFilter: followUp.pendingFilter,
+            direction: followUp.direction,
+            featureTopic: followUp.featureTopic,
+            appKnowledgeIntent: followUp.appKnowledgeIntent
+        )
+    }
+
+    /// Fills ONLY what the message left unspecified; anything it did specify is kept as parsed.
+    private static func fillingGaps(of plan: SpendAIQueryPlan, from followUp: SpendAIFollowUpContext) -> SpendAIQueryPlan {
+        var merged = plan
+        if merged.dateRange == nil {
+            merged.dateRange = followUp.dateRange
+            merged.dateRangeLabel = followUp.dateRangeLabel
+        }
+        if merged.accountFilter == nil { merged.accountFilter = followUp.accountFilter }
+        if merged.merchantFilter == nil { merged.merchantFilter = followUp.merchantFilter }
+        if merged.categoryFilter == nil { merged.categoryFilter = followUp.categoryFilter }
+        if merged.pendingFilter == .all { merged.pendingFilter = followUp.pendingFilter }
+        if merged.direction == .any { merged.direction = followUp.direction }
+        if merged.featureTopic == nil { merged.featureTopic = followUp.featureTopic }
+        return merged
+    }
+
     /// Domain-defining transaction wording ("transaction", "purchase", "charge", "deposit",
     /// "spend"/"spent", "bought"/"buy", "activity", "find my"/"merchant"), an explicit calendar date
     /// or range, or an exact dollar amount — any of these means the user wants a transaction lookup,
@@ -353,7 +518,7 @@ enum AskSpendSmartFallbackRouter {
     /// `.transactions` is already connected-accounts-only.
     private static let transactionIntentWords = [
         "transaction", "purchase", "charge", "merchant", "find my", "activity",
-        "spend", "spent", "bought", "buy", "deposit"
+        "spend", "spent", "bought", "buy", "deposit", "pending", "posted"
     ]
 
     private static func transactionDomainPlan(_ normalized: String, now: Date, calendar: Calendar, weekStartsOnSunday: Bool) -> SpendAIQueryPlan? {
@@ -363,13 +528,17 @@ enum AskSpendSmartFallbackRouter {
         let (fallbackRange, fallbackLabel) = parseDateRange(normalized, now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday)
         let range = explicitDateRange ?? fallbackRange
         let label = explicitDateRange != nil ? "that date" : fallbackLabel
+        let wantsDeposits = normalized.contains("deposit") && !containsAny(normalized, ["spend", "spent"])
+        let pending: SpendAIQueryPlan.PendingFilterSpec = normalized.contains("pending") ? .pendingOnly : (normalized.contains("posted") ? .postedOnly : .all)
         return SpendAIQueryPlan(
             domain: .transactions,
-            operation: generalizedOperation(from: matchOperationKeyword(normalized) ?? .list, domain: .transactions),
+            operation: extractExtremum(normalized) ?? generalizedOperation(from: matchOperationKeyword(normalized) ?? .list, domain: .transactions),
             dateRange: range,
             dateRangeLabel: label,
             accountFilter: extractAccountName(normalized),
-            exactAmount: exactAmount
+            exactAmount: exactAmount,
+            pendingFilter: pending,
+            direction: wantsDeposits ? .depositsOnly : .any
         )
     }
 
@@ -411,10 +580,6 @@ enum AskSpendSmartFallbackRouter {
             .filter { !$0.isEmpty }
     }
 
-    private static func mentionsAnyDomain(_ normalized: String) -> Bool {
-        matchesBudgetExclusionsDomain(normalized)
-            || containsAny(normalized, ["bill", "saving", "week", "month", "balance", "register", "category", "categories", "transaction", "purchase", "charge", "merchant", "calculate transactions", "auto calculate", "quick stat", "what if", "hypothetical"])
-    }
 
     /// Maps the Budget-Exclusions-era `Operation` enum onto the generalized `SpendAIOperation` —
     /// kept as a small translation rather than unifying the two enums, so the original 55 tests
@@ -429,9 +594,191 @@ enum AskSpendSmartFallbackRouter {
         }
     }
 
-    private static func matchFeatureTopicKeyword(_ normalized: String) -> String? {
-        let keywords = ["budget exclusion", "auto calculate", "monthly plan", "quick stat", "manual account", "manual register", "account register", "activity", "weekly budget", "saving", "bill", "pay bills"]
-        return keywords.first { normalized.contains($0) }
+    /// SPENDAI APP KNOWLEDGE PHASE — ordered, longest-first trigger prefixes for the two supported
+    /// intents. Checked with `hasPrefix`, never a bare `contains`, so "How MUCH did I save" and "How
+    /// MANY transactions" (financial "how much"/"how many" questions) never match "how do I"/"how
+    /// can I" — this single structural choice is what makes Part 10's domain-precedence examples
+    /// work correctly without any special-casing per example.
+    private static let navigationTriggerPrefixes = [
+        "where do i find ", "where can i find ", "where do i ", "where can i ", "where is ", "where are ",
+        "how do i ", "how can i ",
+    ]
+    private static let definitionTriggerPrefixes = [
+        "what does ", "what is ", "what's ", "explain ", "why does ", "why is ",
+    ]
+
+    /// "Who built SpendSmart?"/"Who made this app?" — a fixed, narrow prefix set that always
+    /// resolves straight to the "About" entry (developer credit). Deliberately NOT implemented as a
+    /// generic "spendsmart"/"this app" catalog alias: a bare "spendsmart" alias matched via
+    /// substring-contains would wrongly fire on any unrelated topic string that happens to mention
+    /// the app's own name (e.g. the existing "something SpendSmart has never heard of" honest-miss
+    /// fixture) — this hardcoded mapping avoids that collision entirely.
+    private static let whoBuiltTriggerPrefixes = [
+        "who built ", "who made ", "who created ", "who developed ", "who is behind ",
+    ]
+
+    /// The screen-context → catalog-entry-id map for a bare "what does THIS mean" — the ONLY use
+    /// `screenContext` is put to in this router (Part 9's own "no invasive global screen tracking"
+    /// boundary: this reuses the SAME `AskSpendSmartScreenContext` every screen already threads
+    /// through for the model's instructions hint, never a new tracking mechanism).
+    /// Returns plain natural-language text (never a raw catalog id) — the registry always resolves
+    /// `featureTopic` through the SAME `SpendAIAppKnowledgeCatalog.lookup` text-matching path every
+    /// other topic goes through, so this must match that entry's own `displayName`/alias exactly.
+    private static func catalogTopicText(for screenContext: AskSpendSmartScreenContext) -> String {
+        switch screenContext {
+        case .dashboard: return "Dashboard"
+        case .weekly: return "Weekly"
+        case .activity: return "Activity"
+        case .manualAccounts: return "Manual Accounts"
+        case .monthlyPlan: return "Monthly Plan"
+        case .settings: return "Account Settings"
+        }
+    }
+
+    /// Strips one recognized trailing token ("mean"/"do"/"used for") if the remainder actually ends
+    /// with it, then trims trailing punctuation/whitespace — e.g. "auto calculate do" → "auto
+    /// calculate", "current balance mean" → "current balance". A remainder that doesn't end with any
+    /// of these (e.g. "signed mean in calculate transactions") is left as-is; the catalog's own
+    /// substring matching still finds the real topic inside it.
+    private static func stripKnownTrailingWords(_ remainder: String) -> String {
+        var result = remainder.trimmingCharacters(in: CharacterSet(charactersIn: "?.")).trimmingCharacters(in: .whitespaces)
+        for suffix in [" mean", " do", " used for"] where result.hasSuffix(suffix) {
+            result = String(result.dropLast(suffix.count))
+            break
+        }
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Rejects the match if `remainder` contains the standalone word "my" — the one rule that keeps
+    /// "What is my checking balance?" (a financial-data question about the user's OWN account) from
+    /// being mistaken for "What does Current Balance mean?" (an app-knowledge question about the
+    /// term). Only applied to DEFINITION-intent questions: "my" is completely normal and expected in
+    /// a legitimate navigation question ("Where do I add a category for my manual account?" —
+    /// Part 20's own required test 1), so navigation-intent matching never applies this rule.
+    private static func containsPossessiveMy(_ remainder: String) -> Bool {
+        remainder.split(separator: " ").contains("my")
+    }
+
+    /// SPENDAI APP KNOWLEDGE PHASE — the one place a natural-language question becomes an
+    /// `.appFeatureInformation` plan. Returns `nil` (never routes here) whenever: no trigger prefix
+    /// matches at all, a definition-intent remainder contains a possessive "my", or the extracted
+    /// topic matches nothing in `SpendAIAppKnowledgeCatalog` — in every one of those cases the rest
+    /// of `routeGeneralized`'s existing domain chain (or, failing that, Apple's own on-device
+    /// planner) still gets a chance, exactly Part 11's "not a naive catch-all" requirement.
+    private static func matchAppKnowledge(_ normalized: String, screenContext: AskSpendSmartScreenContext?) -> SpendAIQueryPlan? {
+        if whoBuiltTriggerPrefixes.contains(where: { normalized.hasPrefix($0) }) {
+            return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: "About", appKnowledgeIntent: .definition)
+        }
+
+        let intent: SpendAIAppKnowledgeIntent
+        var remainder: String?
+        if let prefix = navigationTriggerPrefixes.first(where: { normalized.hasPrefix($0) }) {
+            intent = .navigation
+            remainder = String(normalized.dropFirst(prefix.count))
+        } else if let prefix = definitionTriggerPrefixes.first(where: { normalized.hasPrefix($0) }) {
+            intent = .definition
+            remainder = String(normalized.dropFirst(prefix.count))
+        } else {
+            return nil
+        }
+        guard let rawRemainder = remainder else { return nil }
+        let topic = stripKnownTrailingWords(rawRemainder)
+        guard !topic.isEmpty else { return nil }
+
+        // "What does THIS mean?" / "What's this?" — resolves against the screen SpendAI was opened
+        // from if one is known; otherwise this is an honest ambiguity, never a guess.
+        if topic == "this" || topic == "that" {
+            guard intent == .definition else { return nil }
+            guard let screenContext else {
+                return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: SpendAIAppKnowledgeCatalog.ambiguousThisSentinel, appKnowledgeIntent: .definition)
+            }
+            return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: catalogTopicText(for: screenContext), appKnowledgeIntent: .definition)
+        }
+
+        if intent == .definition, containsPossessiveMy(topic) { return nil }
+        // "What is the TOTAL of excluded transactions?" asks for a number about a subject; it is not a
+        // request to define one. (Subject vs. intent.)
+        if intent == .definition, startsWithQuantityWord(topic) { return nil }
+
+        switch SpendAIAppKnowledgeCatalog.lookup(topic, includeDebugOnly: false) {
+        case .notFound:
+            // A question about WHERE something is ("where is the flux capacitor?") must never reach
+            // Apple's free chat, which could invent a screen that doesn't exist. The registry answers
+            // an unknown topic with the catalog's own "I can't find that feature" message instead.
+            // ("how do I ..." stays open, since that is often a general money question, not the app.)
+            if intent == .navigation, normalized.hasPrefix("where "), !topic.isEmpty,
+               !["it", "one", "ones", "that", "this", "them", "those", "there"].contains(topic),
+               !containsAny(topic, ["my money", "my spending", "my savings", "my balance"]) {
+                return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: topic, appKnowledgeIntent: .navigation)
+            }
+            return nil
+        case .found(let entry) where entry.id == "calculate-transactions":
+            // PRE-EXISTING BEHAVIOR PRESERVED — the generic "what does Calculate Transactions do"/
+            // "the calculator" phrasing is still owned by the `.calculateTransactions` DOMAIN check
+            // later in this same function (its own explanation string already includes a "Settings
+            // ▸ Tools" breadcrumb), exactly as it was before this phase. Only the narrower Signed/
+            // Absolute definitions above are new `.appFeatureInformation` entries — this bare
+            // "Calculate Transactions" match defers, never duplicates.
+            return nil
+        case .found, .ambiguous:
+            return SpendAIQueryPlan(domain: .appFeatureInformation, operation: .explanation, featureTopic: topic, appKnowledgeIntent: intent)
+        }
+    }
+
+    private static let quantityLeads = [
+        "the total", "total of", "the amount", "the sum", "the number", "number of", "the count",
+        "the balance", "the largest", "the biggest", "the most",
+    ]
+
+    private static func startsWithQuantityWord(_ topic: String) -> Bool {
+        quantityLeads.contains { topic.hasPrefix($0) }
+    }
+
+    /// "how do I add one" / "where is it" / "what does it do" — a question about the thing JUST discussed.
+    private static func pronounAppKnowledgeFollowUpIntent(_ normalized: String) -> SpendAIAppKnowledgeIntent? {
+        let text = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "?.! "))
+        let pronouns: Set<String> = ["one", "it", "that", "this", "them", "there"]
+        let last = text.split(separator: " ").last.map(String.init) ?? ""
+        for prefix in ["how do i ", "how can i ", "where do i ", "where can i ", "where is ", "where are "] where text.hasPrefix(prefix) {
+            return pronouns.contains(last) ? .navigation : nil
+        }
+        for prefix in ["what does ", "what is ", "what's ", "explain "] where text.hasPrefix(prefix) {
+            // "what does it do", "what is it", "what does that mean" — a pronoun, not a new subject.
+            let words = Set(text.split(separator: " ").map(String.init))
+            return words.isDisjoint(with: ["it", "that", "this"]) ? nil : .definition
+        }
+        return nil
+    }
+
+    /// "Which one was largest?" / "the smallest purchase" — a pick over every match.
+    private static func extractExtremum(_ normalized: String) -> SpendAIOperation? {
+        if containsAny(normalized, ["largest", "biggest", "highest", "most expensive", "greatest"]) { return .largest }
+        if containsAny(normalized, ["smallest", "lowest", "cheapest", "least expensive"]) { return .smallest }
+        return nil
+    }
+
+    /// A very short reply with no question words ("Everyday Checking"), used to answer a "which one?" ask.
+    private static func shortReply(_ normalized: String) -> String? {
+        let text = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "?.! "))
+        let words = text.split(separator: " ")
+        guard !words.isEmpty, words.count <= 4, !containsAny(text, ["how", "what", "which", "total", "much", "many"]) else { return nil }
+        return text
+    }
+
+    private static func looksLikeDatePhrase(_ phrase: String, now: Date, calendar: Calendar, weekStartsOnSunday: Bool) -> Bool {
+        SpendAIDateRangeResolver.resolve(phrase.lowercased(), now: now, calendar: calendar, weekStartsOnSunday: weekStartsOnSunday, priorRange: nil).0 != nil
+    }
+
+    private static func extractAfterAny(_ normalized: String, phrases: [String]) -> String? {
+        for phrase in phrases where normalized.contains(phrase) {
+            if let found = extractAfter(normalized, phrase: phrase) { return found }
+        }
+        return nil
+    }
+
+    /// The weekly branch is for questions ABOUT the week's budget, not "show me transactions this week".
+    private static func followUpFreeWeeklyAsk(_ normalized: String) -> Bool {
+        !containsAny(normalized, ["transaction", "purchase", "charge", "deposit"])
     }
 
     private static func extractAccountName(_ normalized: String) -> String? {
@@ -499,9 +846,12 @@ enum AskSpendSmartFallbackRouter {
         for (index, month) in monthNames.enumerated() {
             guard let monthRange = normalized.range(of: month) else { continue }
             let afterMonth = String(normalized[monthRange.upperBound...])
-            guard let dayRegex = try? NSRegularExpression(pattern: #"\d{1,2}"#),
+            // The day must immediately follow the month and stand alone: "october 5" is a day, but
+            // "october 2026" is a month and year (its "20" is not a day), and a number later in the
+            // sentence is not the day either.
+            guard let dayRegex = try? NSRegularExpression(pattern: #"^\.?\s*(\d{1,2})(?:st|nd|rd|th)?(?!\d)"#),
                   let dayMatch = dayRegex.firstMatch(in: afterMonth, range: NSRange(afterMonth.startIndex..., in: afterMonth)),
-                  let dayRange = Range(dayMatch.range, in: afterMonth),
+                  let dayRange = Range(dayMatch.range(at: 1), in: afterMonth),
                   let day = Int(afterMonth[dayRange]) else { continue }
             var components = calendar.dateComponents([.year], from: now)
             components.month = index + 1
@@ -512,3 +862,4 @@ enum AskSpendSmartFallbackRouter {
         return nil
     }
 }
+#endif

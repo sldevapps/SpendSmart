@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import SwiftUI
 
 /// THE ONE shared "SpendAI" header launcher control for screens that need a permanent, compact
@@ -34,3 +36,4 @@ struct SpendAILauncherControl: View {
         .padding()
         .background(Theme.backgroundGradient)
 }
+#endif

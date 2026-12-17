@@ -38,6 +38,8 @@ struct AccountSettingsView: View {
     @State private var isPresentingWeeklySpendingEdit = false
     @State private var isPresentingSavingsGoalEdit = false
     @State private var isPresentingCategoryManagement = false
+    /// ACCOUNT VIEW ORDER PHASE
+    @State private var isPresentingAccountViewOrder = false
 
     private var settings: BudgetSettings {
         if let existing = settingsList.first {
@@ -52,19 +54,41 @@ struct AccountSettingsView: View {
         categories.filter { !$0.isArchived }
     }
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — this section drives the one genuinely GLOBAL
+    /// `BudgetSettings` singleton, so it must read exactly one deterministic account's plan, never
+    /// an arbitrary `.first` off however many now exist. `primaryAccount` (the earliest-created
+    /// Manual Account) is the SAME account `MonthlyPlanView.applyBudgetAutoCalculateIfNeeded` alone
+    /// is allowed to write from — keeping this section's display and that write path in agreement.
+    /// With only one Manual Account, this is exactly that account, so behavior is unchanged.
+    private var primaryAccount: Account? {
+        MonthlyPlanAccountMigrationService.primaryAccount(in: allAccounts)
+    }
+
+    private var primaryPlanSettings: MonthlyPlanSettings? {
+        monthlyPlanSettingsList.first { $0.account?.id == primaryAccount?.id }
+    }
+
+    private var primaryIncomeSources: [IncomeSource] {
+        incomeSources.filter { $0.account?.id == primaryAccount?.id }
+    }
+
+    private var primaryRecurringExpenses: [RecurringExpense] {
+        recurringExpenses.filter { $0.planAccount?.id == primaryAccount?.id }
+    }
+
     /// Identical formula/call chain to `SettingsView`'s own prior copy — see that type's own
     /// header (before this move) for the full reasoning. Never a duplicated or alternate formula.
     private var currentMonthFlexibleSpendingAvailable: Decimal {
         let month = DateRangeHelper.currentMonthRange()
-        let income = MonthlyPlanCalculator.estimatedMonthlyIncome(incomeSources, in: month)
-        let fixedExpenses = MonthlyPlanCalculator.estimatedMonthlyFixedExpenses(recurringExpenses, in: month)
-        let goal = monthlyPlanSettingsList.first?.monthlySavingsGoal ?? 0
-        let buffer = monthlyPlanSettingsList.first?.bufferAmount ?? 0
+        let income = MonthlyPlanCalculator.estimatedMonthlyIncome(primaryIncomeSources, in: month)
+        let fixedExpenses = MonthlyPlanCalculator.estimatedMonthlyFixedExpenses(primaryRecurringExpenses, in: month)
+        let goal = primaryPlanSettings?.monthlySavingsGoal ?? 0
+        let buffer = primaryPlanSettings?.bufferAmount ?? 0
         return MonthlyPlanCalculator.flexibleSpendingAvailable(income: income, fixedExpenses: fixedExpenses, savingsGoal: goal, bufferAmount: buffer)
     }
 
     private var currentEffectivePlannedWeeklySpending: Decimal {
-        MonthlyPlanCalculator.effectivePlannedWeeklySpending(override: monthlyPlanSettingsList.first?.plannedWeeklySpendingOverride, flexibleSpendingAvailable: currentMonthFlexibleSpendingAvailable)
+        MonthlyPlanCalculator.effectivePlannedWeeklySpending(override: primaryPlanSettings?.plannedWeeklySpendingOverride, flexibleSpendingAvailable: currentMonthFlexibleSpendingAvailable)
     }
 
     private var automaticPlannedWeeklySpending: Decimal {
@@ -72,7 +96,7 @@ struct AccountSettingsView: View {
     }
 
     private func syncBudgetSettingsFromMonthlyPlan() {
-        let goal = monthlyPlanSettingsList.first?.monthlySavingsGoal ?? 0
+        let goal = primaryPlanSettings?.monthlySavingsGoal ?? 0
         let expectedWeeklyLimit = currentEffectivePlannedWeeklySpending
         if settings.monthlyGoal != goal || settings.weeklySpendingLimit != expectedWeeklyLimit {
             settings.applyMonthlyPlanAutoCalculate(monthlyPlanSavingsGoal: goal, monthlySpendRemaining: expectedWeeklyLimit * 4)
@@ -112,17 +136,25 @@ struct AccountSettingsView: View {
             .sheet(isPresented: $isPresentingAccountRelatedOptions) {
                 AccountRelatedOptionsView()
             }
-            .sheet(isPresented: $isPresentingConnectedAccounts) {
+            // PLAID LINK FREEZE FIX — Connected Accounts is presented full-screen instead of as a sheet.
+            // This view is itself a `.sheet` from `SettingsView`, so a sheet here nested Connected
+            // Accounts as a second sheet and Plaid Link's own sheet (a UIKit-bridged LinkKit view
+            // controller) as a third. Three nested sheets can silently fail to present, leaving
+            // "Connecting…" forever with no error. A full-screen cover is a different presentation
+            // mechanism, so Link ends up only one level deep. `ConnectedAccountsView` is unchanged
+            // and still has its own "Done" button; its other presenters (Dashboard, Account List)
+            // are shallower and unaffected.
+            .fullScreenCover(isPresented: $isPresentingConnectedAccounts) {
                 ConnectedAccountsView()
             }
             .sheet(isPresented: $isPresentingMonthlyPlan) {
                 MonthlyPlanEntryView()
             }
             .sheet(isPresented: $isPresentingWeeklySpendingEdit) {
-                PlannedWeeklySpendingEditView(settings: monthlyPlanSettingsList.first, automaticAmount: automaticPlannedWeeklySpending)
+                PlannedWeeklySpendingEditView(settings: primaryPlanSettings, automaticAmount: automaticPlannedWeeklySpending, account: primaryAccount)
             }
             .sheet(isPresented: $isPresentingSavingsGoalEdit) {
-                MonthlyPlanSettingsEditView(settings: monthlyPlanSettingsList.first)
+                MonthlyPlanSettingsEditView(settings: primaryPlanSettings, account: primaryAccount)
             }
             .onChange(of: isPresentingWeeklySpendingEdit) { _, isPresented in
                 if !isPresented { syncBudgetSettingsFromMonthlyPlan() }
@@ -132,6 +164,9 @@ struct AccountSettingsView: View {
             }
             .sheet(isPresented: $isPresentingSecurityNotes) {
                 SecurityNotesView()
+            }
+            .sheet(isPresented: $isPresentingAccountViewOrder) {
+                AccountViewOrderView()
             }
             .sheet(isPresented: $isPresentingCategoryManagement) {
                 CategoryManagementView()
@@ -524,6 +559,28 @@ struct AccountSettingsView: View {
                         Text(plaidConnection.isConnected ? "Connected" : "Not Connected")
                             .font(Theme.captionFont)
                             .foregroundStyle(Theme.textTertiary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, Theme.Spacing.lg)
+
+            // ACCOUNT VIEW ORDER PHASE — a separate persisted preference from Connected Accounts
+            // management itself (that screen connects/disconnects institutions; this one only
+            // controls the display order Dashboard's Recent Activity and Weekly's Daily Breakdown
+            // present accounts in).
+            CardBackground {
+                Button {
+                    isPresentingAccountViewOrder = true
+                } label: {
+                    HStack {
+                        Text("Account View Order")
+                            .font(Theme.bodyFont)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Theme.textTertiary)

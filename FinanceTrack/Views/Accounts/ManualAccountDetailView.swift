@@ -1,12 +1,83 @@
 import SwiftUI
 import SwiftData
 
+/// ACCOUNT REGISTER — CHOOSE ACCOUNT PHASE — the public entry point, unchanged `init(account:)`
+/// signature so neither existing call site (`AccountListView`'s row tap, the Dashboard's Checking
+/// Register Favorite) needs to change. Owns which Manual Account is CURRENTLY displayed
+/// (`selectedAccount`) and renders `ManualAccountRegisterContentView` — the entire previous
+/// implementation of this screen, unchanged except for the new "Choose Account" section — keyed by
+/// `.id(selectedAccount.id)` so switching accounts tears down and rebuilds that content fresh,
+/// including its own `@Query` (scoped to the account via `#Predicate` at `init` time — see that
+/// type's own header for why this can't just be a `@State` mutation). This is the exact same
+/// technique this screen already used for `PayBillsView(account:).id(account.id)`, one level up.
+struct ManualAccountDetailView: View {
+    @State private var selectedAccount: Account
+    @Query(sort: \Account.name) private var allAccounts: [Account]
+    @State private var isPresentingChooseAccount = false
+    @State private var isPresentingAddAccountFromChooser = false
+
+    /// Opens straight into Calculate Entries with this session — used only by the screenshot harness
+    /// (`ResponsiveLayoutAuditTests`) to render that mode without tapping the calculator menu.
+    private let previewCalculateSession: RegisterCalculateSession?
+
+    init(account: Account) {
+        _selectedAccount = State(initialValue: account)
+        self.previewCalculateSession = nil
+    }
+
+    init(account: Account, previewCalculateSession: RegisterCalculateSession) {
+        _selectedAccount = State(initialValue: account)
+        self.previewCalculateSession = previewCalculateSession
+    }
+
+    /// Every account `ManualAccountDetailView` itself can display — non-archived, non-credit-card
+    /// (credit cards have their own `CreditCardDetailView`) — alphabetical by name so a renamed
+    /// account never jumps around and two similarly-named accounts sort predictably.
+    private var manualAccounts: [Account] {
+        allAccounts
+            .filter { !$0.isArchived && $0.type != .creditCard }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        ManualAccountRegisterContentView(
+            account: selectedAccount,
+            manualAccounts: manualAccounts,
+            previewCalculateSession: previewCalculateSession,
+            onChooseAccount: { isPresentingChooseAccount = true }
+        )
+        .id(selectedAccount.id)
+        .sheet(isPresented: $isPresentingChooseAccount) {
+            ChooseManualAccountView(
+                accounts: manualAccounts,
+                selectedAccountID: selectedAccount.id,
+                onSelect: { account in
+                    selectedAccount = account
+                    isPresentingChooseAccount = false
+                },
+                onAddAccount: {
+                    isPresentingChooseAccount = false
+                    isPresentingAddAccountFromChooser = true
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingAddAccountFromChooser) {
+            AddAccountView()
+        }
+    }
+}
+
 /// Full detail/register screen for a single NON-credit-card Manual Account (checking, savings,
 /// cash, other) — the checking/savings/cash/other counterpart to `CreditCardDetailView`. Shows
 /// the account's balance, its "Track as part of Monthly Spending?" default, and every manually
 /// entered transaction against it, with safe per-transaction deletion.
-struct ManualAccountDetailView: View {
+private struct ManualAccountRegisterContentView: View {
     @Bindable var account: Account
+    /// Every account offered by "Choose Account" — passed down from `ManualAccountDetailView` so
+    /// this content view stays a pure function of "one account," never running its own `@Query`
+    /// for the full account list.
+    let manualAccounts: [Account]
+    var onChooseAccount: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(PrivacyModeManager.self) private var privacyMode
@@ -37,12 +108,26 @@ struct ManualAccountDetailView: View {
     /// Select/Cancel + checkbox-per-row + bottom action-bar pattern `ExpenseListView`'s "Activity
     /// Register Import" feature already established, rather than inventing a second selection UI.
     @State private var isSelectingTransactions = false
+    /// REGISTER CALCULATE ENTRIES — a separate mode from delete-selection (every entry, including
+    /// Plaid-imported ones, can be ticked to be totalled).
+    @State private var isCalculatingEntries = false
+    @State private var calculateSession = RegisterCalculateSession()
+    @State private var isPresentingCalculateResults = false
     @State private var selectedTransactionIDs: Set<UUID> = []
     @State private var isPresentingBulkDeletionConfirmation = false
     @State private var bulkDeletionFailureCount = 0
 
-    init(account: Account) {
+    /// Screenshot-harness entry: the same screen, opened straight into Calculate Entries with `previewCalculateSession`.
+    init(account: Account, manualAccounts: [Account], previewCalculateSession: RegisterCalculateSession?, onChooseAccount: @escaping () -> Void) {
+        self.init(account: account, manualAccounts: manualAccounts, onChooseAccount: onChooseAccount)
+        _calculateSession = State(initialValue: previewCalculateSession ?? RegisterCalculateSession())
+        _isCalculatingEntries = State(initialValue: previewCalculateSession != nil)
+    }
+
+    init(account: Account, manualAccounts: [Account], onChooseAccount: @escaping () -> Void) {
         self.account = account
+        self.manualAccounts = manualAccounts
+        self.onChooseAccount = onChooseAccount
         let accountID = account.id
         _accountTransactions = Query(
             filter: #Predicate<FinanceTransaction> { transaction in
@@ -57,6 +142,8 @@ struct ManualAccountDetailView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: Theme.Spacing.lg) {
+                    chooseAccountSection
+
                     summaryCard
                         .padding(.horizontal, Theme.Spacing.lg)
 
@@ -185,7 +272,21 @@ struct ManualAccountDetailView: View {
             .safeAreaInset(edge: .bottom) {
                 if isSelectingTransactions, !selectedTransactionIDs.isEmpty {
                     selectedActionBar
+                } else if isCalculatingEntries {
+                    CalculateEntriesBar(
+                        calculation: calculateSession.calculation(in: accountTransactions),
+                        counts: calculateSession.counts(in: accountTransactions, now: .now),
+                        scopeText: "\(account.name) register · \(calculateSession.filters.summary(now: .now))",
+                        isPrivacyModeEnabled: privacyMode.isEnabled,
+                        onShowTotals: { isPresentingCalculateResults = true }
+                    )
                 }
+            }
+            .sheet(isPresented: $isPresentingCalculateResults) {
+                CalculateEntriesResultsView(
+                    calculation: calculateSession.calculation(in: accountTransactions),
+                    isPrivacyModeEnabled: privacyMode.isEnabled
+                )
             }
         }
         .preferredColorScheme(.dark)
@@ -226,6 +327,37 @@ struct ManualAccountDetailView: View {
     }
 
     // MARK: - Sections
+
+    /// ACCOUNT REGISTER — CHOOSE ACCOUNT PHASE — shown only when more than one Manual Account
+    /// exists (`manualAccounts` already excludes archived/credit-card accounts — see
+    /// `ManualAccountDetailView.manualAccounts`'s own header), ABOVE `summaryCard` per Scott's own
+    /// explicit placement. With exactly one Manual Account, this renders nothing — today's UI is
+    /// preserved unchanged.
+    @ViewBuilder
+    private var chooseAccountSection: some View {
+        if manualAccounts.count > 1 {
+            Button(action: onChooseAccount) {
+                CardBackground(padding: Theme.Spacing.md) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Choose Account")
+                                .font(Theme.captionFont)
+                                .foregroundStyle(Theme.textTertiary)
+                            Text(account.name)
+                                .font(Theme.bodyFont.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, Theme.Spacing.lg)
+        }
+    }
 
     private var summaryCard: some View {
         CardBackground(tint: Color(hex: account.colorHex) ?? Theme.accent) {
@@ -280,14 +412,21 @@ struct ManualAccountDetailView: View {
     /// content-sized pills built from `compactPillButton`, so the row lays out left-to-right at
     /// natural width with a trailing `Spacer` absorbing any leftover space instead of one button
     /// swallowing it.
+    ///
+    /// RESPONSIVE UI — the four controls together are ~412pt wide at natural size, wider than the
+    /// content area of every iPhone narrower than a Pro Max. As a plain `HStack` of `.fixedSize()`
+    /// pills that overflowed, which stretched the whole register's scroll content wider than the
+    /// screen and clipped everything on it (confirmed at 375pt and 414pt). `WrappingHStack` keeps
+    /// each pill at natural size and left-aligned, and only starts a second line when the first
+    /// is genuinely full — identical to the old row wherever it fits.
     private var actionsRow: some View {
-        HStack(spacing: Theme.Spacing.sm) {
+        WrappingHStack(spacing: Theme.Spacing.sm, lineSpacing: Theme.Spacing.sm) {
             addTransactionButton
             payBillsButton
             editButton
             calculatorButton
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var addTransactionButton: some View {
@@ -344,8 +483,13 @@ struct ManualAccountDetailView: View {
     /// gradient pills regardless of theme. The visible glyph is 32×32, centered inside a 44×44 tap
     /// target so the touch area doesn't shrink.
     private var calculatorButton: some View {
-        Button {
-            isPresentingCalculator = true
+        Menu {
+            Button("Calculator", systemImage: "plus.forwardslash.minus") {
+                isPresentingCalculator = true
+            }
+            Button("Calculate Entries", systemImage: "checklist.checked") {
+                startCalculatingEntries()
+            }
         } label: {
             Image("CalculatorIcon")
                 .resizable()
@@ -355,6 +499,7 @@ struct ManualAccountDetailView: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Calculator")
+        .accessibilityHint("Choose Calculator or Calculate Entries")
     }
 
     /// The consolidated, clearly-visible account-actions control — replaces relying on a tiny
@@ -393,7 +538,14 @@ struct ManualAccountDetailView: View {
                     .foregroundStyle(Theme.textTertiary)
                     .padding(.horizontal, Theme.Spacing.lg)
             } else {
-                if hasEligibleManualTransactions {
+                if isCalculatingEntries {
+                    calculateControlRow
+                    CalculateFilterPanel(
+                        filters: $calculateSession.filters,
+                        categoryOptions: Array(Set(accountTransactions.compactMap { $0.category?.name })).sorted()
+                    )
+                }
+                if hasEligibleManualTransactions, !isCalculatingEntries {
                     selectControlRow
                     if !isSelectingTransactions {
                         Text("Use the options button or press and hold a manual entry to delete it.")
@@ -404,9 +556,9 @@ struct ManualAccountDetailView: View {
                 }
                 CardBackground {
                     VStack(spacing: Theme.Spacing.md) {
-                        ForEach(Array(accountTransactions.enumerated()), id: \.element.id) { index, transaction in
+                        ForEach(Array(displayedTransactions.enumerated()), id: \.element.id) { index, transaction in
                             transactionRow(transaction)
-                            if index < accountTransactions.count - 1 {
+                            if index < displayedTransactions.count - 1 {
                                 Divider().overlay(Theme.cardStroke)
                             }
                         }
@@ -415,6 +567,34 @@ struct ManualAccountDetailView: View {
                 .padding(.horizontal, Theme.Spacing.lg)
             }
         }
+    }
+
+    /// Entries the register list shows: everything normally; the filtered set in Calculate Entries mode.
+    private var displayedTransactions: [FinanceTransaction] {
+        isCalculatingEntries ? calculateSession.visible(in: accountTransactions, now: .now) : accountTransactions
+    }
+
+    /// REGISTER CALCULATE ENTRIES — entered from the calculator icon's menu (see `calculatorButton`).
+    private func startCalculatingEntries() {
+        calculateSession = RegisterCalculateSession()
+        isSelectingTransactions = false
+        selectedTransactionIDs = []
+        isCalculatingEntries = true
+    }
+
+    private func stopCalculatingEntries() {
+        isCalculatingEntries = false
+        isPresentingCalculateResults = false
+        calculateSession = RegisterCalculateSession()
+    }
+
+    private var calculateControlRow: some View {
+        CalculateControlsRow(
+            counts: calculateSession.counts(in: accountTransactions, now: .now),
+            onDone: stopCalculatingEntries,
+            onSelectAllShown: { calculateSession.selectAllVisible(in: accountTransactions, now: .now) },
+            onClearAll: { calculateSession.clearAll() }
+        )
     }
 
     /// BULK DELETE — Select/Cancel, exactly the same control shape
@@ -482,6 +662,10 @@ struct ManualAccountDetailView: View {
                 .disabled(!isEligibleForDeletion)
                 .padding(.trailing, Theme.Spacing.xs)
                 .accessibilityLabel(selectedTransactionIDs.contains(transaction.id) ? "Deselect" : "Select")
+            } else if isCalculatingEntries {
+                CalculateEntryCheckbox(isSelected: calculateSession.isSelected(transaction)) {
+                    calculateSession.toggle(transaction)
+                }
             } else {
                 // REGISTER PAID CHECKBOX — a purely local "I actually sent/paid this" tracking
                 // flag, independent of everything else this transaction represents (see
@@ -510,7 +694,7 @@ struct ManualAccountDetailView: View {
                         }
                     }
                 }
-            if !isSelectingTransactions, isEligibleForDeletion {
+            if !isSelectingTransactions, !isCalculatingEntries, isEligibleForDeletion {
                 transactionOptionsMenu(for: transaction)
             }
         }

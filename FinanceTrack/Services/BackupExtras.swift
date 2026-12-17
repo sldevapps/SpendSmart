@@ -76,6 +76,38 @@ struct BackupExtras: Codable, Equatable {
         let orderedDestinationIDs: [String]
         let updatedAt: Date
         let checkingRegisterAccountID: UUID?
+        let orderedAccountKeys: [String]
+        let activityDefaultAccountKey: String?
+        let isConnectedAccountsExpanded: Bool
+
+        init(
+            id: UUID, orderedDestinationIDs: [String], updatedAt: Date, checkingRegisterAccountID: UUID?,
+            orderedAccountKeys: [String] = [], activityDefaultAccountKey: String? = nil, isConnectedAccountsExpanded: Bool = true
+        ) {
+            self.id = id
+            self.orderedDestinationIDs = orderedDestinationIDs
+            self.updatedAt = updatedAt
+            self.checkingRegisterAccountID = checkingRegisterAccountID
+            self.orderedAccountKeys = orderedAccountKeys
+            self.activityDefaultAccountKey = activityDefaultAccountKey
+            self.isConnectedAccountsExpanded = isConnectedAccountsExpanded
+        }
+
+        // ACCOUNT VIEW ORDER / CONNECTED ACCOUNTS COLLAPSIBLE PHASES — a custom decoder so a backup
+        // file exported before these fields existed (missing keys entirely) still decodes cleanly,
+        // matching this model's own "no explicit preference yet" convention (which for the collapse
+        // flag means defaulting to `true`/expanded, never retroactively hiding accounts) rather than
+        // failing restore.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            orderedDestinationIDs = try c.decode([String].self, forKey: .orderedDestinationIDs)
+            updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+            checkingRegisterAccountID = try c.decodeIfPresent(UUID.self, forKey: .checkingRegisterAccountID)
+            orderedAccountKeys = try c.decodeIfPresent([String].self, forKey: .orderedAccountKeys) ?? []
+            isConnectedAccountsExpanded = try c.decodeIfPresent(Bool.self, forKey: .isConnectedAccountsExpanded) ?? true
+            activityDefaultAccountKey = try c.decodeIfPresent(String.self, forKey: .activityDefaultAccountKey)
+        }
     }
 
     struct QuickStatsDTO: Codable, Equatable {
@@ -205,7 +237,11 @@ extension SpendSmartBackupService {
             )
         }
         extras.favorites = try context.fetch(FetchDescriptor<FavoritesSettings>()).map {
-            BackupExtras.FavoritesDTO(id: $0.id, orderedDestinationIDs: $0.orderedDestinationIDs, updatedAt: $0.updatedAt, checkingRegisterAccountID: $0.checkingRegisterAccountID)
+            BackupExtras.FavoritesDTO(
+                id: $0.id, orderedDestinationIDs: $0.orderedDestinationIDs, updatedAt: $0.updatedAt, checkingRegisterAccountID: $0.checkingRegisterAccountID,
+                orderedAccountKeys: $0.orderedAccountKeys, activityDefaultAccountKey: $0.activityDefaultAccountKey,
+                isConnectedAccountsExpanded: $0.isConnectedAccountsExpanded
+            )
         }
         extras.quickStats = try context.fetch(FetchDescriptor<QuickStatsSettings>()).map {
             BackupExtras.QuickStatsDTO(id: $0.id, hiddenRawIDs: $0.hiddenRawIDs, updatedAt: $0.updatedAt)
@@ -302,7 +338,11 @@ extension SpendSmartBackupService {
             ))
         }
         for dto in extras.favorites {
-            context.insert(FavoritesSettings(id: dto.id, orderedDestinationIDs: dto.orderedDestinationIDs, updatedAt: dto.updatedAt, checkingRegisterAccountID: dto.checkingRegisterAccountID))
+            context.insert(FavoritesSettings(
+                id: dto.id, orderedDestinationIDs: dto.orderedDestinationIDs, updatedAt: dto.updatedAt, checkingRegisterAccountID: dto.checkingRegisterAccountID,
+                orderedAccountKeys: dto.orderedAccountKeys, activityDefaultAccountKey: dto.activityDefaultAccountKey,
+                isConnectedAccountsExpanded: dto.isConnectedAccountsExpanded
+            ))
         }
         for dto in extras.quickStats {
             context.insert(QuickStatsSettings(id: dto.id, hiddenRawIDs: dto.hiddenRawIDs, updatedAt: dto.updatedAt))

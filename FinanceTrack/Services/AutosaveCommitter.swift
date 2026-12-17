@@ -79,7 +79,8 @@ enum AutosaveCommitter {
         twiceMonthlySecondDayNumber: Int? = nil,
         twiceMonthlySecondDayIsLastDay: Bool = false,
         note: String,
-        modelContext: ModelContext
+        modelContext: ModelContext,
+        account: Account? = nil
     ) -> IncomeSource {
         if let existing {
             existing.name = name
@@ -109,7 +110,8 @@ enum AutosaveCommitter {
             twiceMonthlyFirstDayIsLastDay: twiceMonthlyFirstDayIsLastDay,
             twiceMonthlySecondDayNumber: twiceMonthlySecondDayNumber,
             twiceMonthlySecondDayIsLastDay: twiceMonthlySecondDayIsLastDay,
-            note: note
+            note: note,
+            account: account
         )
         modelContext.insert(created)
         return created
@@ -149,7 +151,8 @@ enum AutosaveCommitter {
         paymentAccount: Account?,
         isEssential: Bool,
         note: String,
-        modelContext: ModelContext
+        modelContext: ModelContext,
+        planAccount: Account? = nil
     ) -> RecurringExpense {
         if let existing {
             existing.name = name
@@ -175,7 +178,8 @@ enum AutosaveCommitter {
             dueDate: dueDate,
             paymentAccount: paymentAccount,
             isEssential: isEssential,
-            note: note
+            note: note,
+            planAccount: planAccount
         )
         modelContext.insert(created)
         return created

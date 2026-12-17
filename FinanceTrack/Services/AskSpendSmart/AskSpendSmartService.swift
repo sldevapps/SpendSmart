@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 
 /// One message in an Ask SpendSmart conversation — never sent to a backend or the cloud (see
@@ -174,3 +176,4 @@ enum AskSpendSmartServiceFactory {
         return SystemAskSpendSmartService(toolContext: toolContext, screenContext: screenContext)
     }
 }
+#endif

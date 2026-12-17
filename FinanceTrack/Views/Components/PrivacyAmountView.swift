@@ -14,6 +14,7 @@ struct PrivacyAmountView: View {
             Text("•••••")
                 .font(font)
                 .foregroundStyle(color)
+                .lineLimit(1)
                 .accessibilityLabel("Amount hidden")
         } else {
             AmountText(amount: amount, font: font, color: color, prefix: prefix)

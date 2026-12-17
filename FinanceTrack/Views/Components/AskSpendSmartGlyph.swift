@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import SwiftUI
 
 /// THE ONE consistent SpendAI icon rendering. Used directly by `MonthlyPlanView`'s own toolbar
@@ -31,3 +33,4 @@ struct AskSpendSmartGlyph: View {
         .padding()
         .background(Theme.backgroundGradient)
 }
+#endif

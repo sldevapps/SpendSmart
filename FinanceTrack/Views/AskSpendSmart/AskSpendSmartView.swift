@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import SwiftUI
 import SwiftData
 import UIKit
@@ -35,7 +37,7 @@ struct AskSpendSmartView: View {
     var screenContext: AskSpendSmartScreenContext = .dashboard
 
     @State private var conversationModel: AskSpendSmartConversationModel?
-    @State private var inputText = ""
+    @State private var composer = SpendAIComposerState()
 
     /// VOICE-FIRST OPEN — SpendAI defaults to listening for your question every time it opens
     /// (Scott's explicit request); `.keyboard` is both the fallback when permission is denied and
@@ -70,6 +72,14 @@ struct AskSpendSmartView: View {
                 }
             }
             .background(Theme.backgroundGradient.ignoresSafeArea())
+            #if DEBUG
+            // DEBUG-ONLY: shows how the last answer was actually produced (AI-first vs deterministic
+            // fallback, which tools ran, timing). Never contains questions, amounts or stored text, and is
+            // compiled out of Release builds.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                SpendAIDebugRouteBanner()
+            }
+            #endif
             .toolbar {
                 ToolbarItem(placement: .principal) { headerBrand }
                 ToolbarItem(placement: .cancellationAction) {
@@ -141,7 +151,7 @@ struct AskSpendSmartView: View {
         inputMode = .voice
         voiceInput.startListening { [weak conversationModel] transcript in
             guard let conversationModel else { return }
-            inputText = transcript
+            composer.draft = transcript
             send(conversationModel)
         }
     }
@@ -322,8 +332,11 @@ struct AskSpendSmartView: View {
 
     private func inputBar(_ conversationModel: AskSpendSmartConversationModel) -> some View {
         HStack(spacing: Theme.Spacing.sm) {
-            TextField("Ask SpendAI a question", text: $inputText, axis: .vertical)
+            TextField("Ask SpendAI a question", text: $composer.draft, axis: .vertical)
                 .textFieldStyle(.plain)
+                // A keyboard/dictation commit can write the text that was just sent back into the field
+                // after it was cleared; the composer discards exactly that echo (and nothing else).
+                .onChange(of: composer.draft) { _, _ in composer.discardEchoOfSubmission() }
                 .lineLimit(1...4)
                 .padding(.vertical, Theme.Spacing.sm)
                 .padding(.leading, Theme.Spacing.sm)
@@ -336,7 +349,7 @@ struct AskSpendSmartView: View {
                 .overlay(alignment: .trailing) {
                     Button {
                         guard voiceInput.currentPermissionState() == .authorized else { return }
-                        inputText = ""
+                        composer.reset()
                         startVoiceListening(conversationModel)
                     } label: {
                         Image(systemName: "mic.fill")
@@ -364,7 +377,7 @@ struct AskSpendSmartView: View {
     }
 
     private func canSubmit(_ conversationModel: AskSpendSmartConversationModel) -> Bool {
-        conversationModel.canSend && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        conversationModel.canSend && composer.hasContent
     }
 
     /// FRESH SNAPSHOT PHASE — built fresh from this `body` evaluation's OWN `@Query`
@@ -381,7 +394,9 @@ struct AskSpendSmartView: View {
             recurringExpenses: recurringExpenses,
             budgetSettings: budgetSettingsList.first,
             monthlyPlanSettings: monthlyPlanSettingsList.first,
-            savingsEntries: savingsEntries
+            savingsEntries: savingsEntries,
+            monthlyPlanSettingsList: monthlyPlanSettingsList,
+            screenContext: screenContext
         )
     }
 
@@ -401,9 +416,13 @@ struct AskSpendSmartView: View {
     /// directly). Never restarting here is also what keeps a typed question from ever grabbing the
     /// microphone for its own next turn.
     private func send(_ conversationModel: AskSpendSmartConversationModel) {
-        guard canSubmit(conversationModel) else { return }
-        let text = inputText
-        inputText = ""
+        // Accept the message first: capture the trimmed text and blank the field in one step, so the
+        // text is sent from this captured value and the composer is empty for the next question.
+        // Typed and voice questions share this path, so both leave a blank composer. The structured
+        // follow-up context lives in the orchestrator and is not touched by any of this.
+        guard conversationModel.canSend, let text = composer.takeSubmission() else { return }
+        // The voice bar shows `voiceInput.transcript`; it must stop showing the question just sent.
+        voiceInput.clearTranscript()
         dismissKeyboard()
         let freshContext = currentToolContext()
         Task {
@@ -456,6 +475,9 @@ struct AskSpendSmartView: View {
         }
         conversationModel = AskSpendSmartConversationModel(availability: availability, service: service, initialMessages: initialMessages)
         inputMode = .keyboard
+        // A new conversation starts with a blank composer and no leftover dictated text.
+        composer.reset()
+        voiceInput.clearTranscript()
     }
 
     private func dismissKeyboard() {
@@ -505,3 +527,25 @@ private struct AskSpendSmartThinkingIndicator: View {
         .modelContainer(SampleData.previewContainer)
         .environment(PlaidConnectionManager())
 }
+
+#if DEBUG
+private struct SpendAIDebugRouteBanner: View {
+    @State private var showDetails = false
+    var body: some View {
+        let diagnostics = SpendAIDiagnostics.shared
+        Button { showDetails = true } label: {
+            Text("DEBUG · " + (diagnostics.lastSummary ?? "no answer yet") + "  ›  tap for details")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.yellow.opacity(0.9))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10).padding(.vertical, 3)
+                .background(Color.black.opacity(0.55))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("spendai-debug-route")
+        .sheet(isPresented: $showDetails) { SpendAIDebugDetailsView() }
+    }
+}
+#endif
+#endif

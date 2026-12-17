@@ -67,6 +67,14 @@ final class IncomeSource {
     /// design (see `UserDataStoreManager`/`LegacyDataMigrator`); not yet enforced or required.
     var ownerUserID: UUID?
 
+    /// PER-ACCOUNT MONTHLY PLAN PHASE — which Manual Account's Monthly Plan this income belongs
+    /// to. Optional, unidirectional, no relationship change to `Account` itself — same established
+    /// pattern as `RecurringExpense.paymentAccount` (see that model's own header). `nil` only for a
+    /// row that predates this phase and hasn't yet been backfilled by
+    /// `LegacyDataMigrator`/the one-time Monthly Plan account-assignment sweep (see
+    /// `MonthlyPlanAccountMigrationService`) — never treated as "global"/"belongs to every account."
+    var account: Account?
+
     init(
         id: UUID = UUID(),
         name: String,
@@ -84,7 +92,8 @@ final class IncomeSource {
         note: String = "",
         createdAt: Date = .now,
         updatedAt: Date = .now,
-        ownerUserID: UUID? = nil
+        ownerUserID: UUID? = nil,
+        account: Account? = nil
     ) {
         self.id = id
         self.name = name
@@ -103,6 +112,7 @@ final class IncomeSource {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.ownerUserID = ownerUserID
+        self.account = account
     }
 
     /// The Monthly deposit day, typed — `nil` if neither a numeric day nor Last Day has been set

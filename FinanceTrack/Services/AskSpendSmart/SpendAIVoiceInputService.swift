@@ -1,3 +1,5 @@
+#if DEBUG
+// RELEASE-EXCLUDED: SpendAI is compiled only into Debug builds (see SpendAIFeature).
 import Foundation
 import Observation
 import Speech
@@ -156,6 +158,20 @@ final class SpendAIVoiceInputService {
         }
     }
 
+    /// Empties the transcript once its question has been submitted, so the voice bar goes back to
+    /// "Ask another question…" instead of continuing to show a question that was already sent. A no-op
+    /// while a session is live (that transcript is still being spoken).
+    func clearTranscript() {
+        guard !isListening else { return }
+        transcript = ""
+    }
+
+    #if DEBUG
+    /// Test seam only: a transcript is otherwise produced solely by a live speech session, which a unit
+    /// test cannot start. Compiled out of Release.
+    func debugSetTranscript(_ text: String) { transcript = text }
+    #endif
+
     /// Tears down the audio engine/recognition task — safe to call multiple times (a `.isFinal`
     /// result, an error, an explicit "Keyboard" tap, and view disappearance can all reach this).
     func stopListening() {
@@ -172,3 +188,4 @@ final class SpendAIVoiceInputService {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
+#endif

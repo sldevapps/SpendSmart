@@ -183,6 +183,10 @@ struct ConnectedAccountsView: View {
     @State private var isPresentingImportReview = false
     @State private var linkSession: PlaidLinkSession?
     @State private var isPresentingLink = false
+    /// PLAID LINK FREEZE FIX — armed when Link is asked to present; cancelled the moment LinkKit
+    /// reports its content loaded (or the attempt ends). If it ever fires, Link was requested but
+    /// never actually appeared, and the attempt is reset instead of leaving "Connecting…" forever.
+    @State private var presentationWatchdog: Task<Void, Never>?
     /// Whether the in-flight Link session is a reconnect (update mode) for an existing
     /// connection, vs. a brand-new one — determines what `handleLinkSuccess` does afterward.
     @State private var linkReconnectingConnectionId: String?
@@ -285,6 +289,9 @@ struct ConnectedAccountsView: View {
                             connectionCard(connection)
                         }
                         addInstitutionCard
+                        #if DEBUG
+                        plaidLinkDiagnosticsPanel
+                        #endif
                         howThisWorksCard
                         manageSection
                     } else {
@@ -307,7 +314,13 @@ struct ConnectedAccountsView: View {
             .sheet(isPresented: $isPresentingImportReview) {
                 ImportedTransactionsReviewView()
             }
-            .sheet(isPresented: $isPresentingLink) {
+            .sheet(isPresented: $isPresentingLink, onDismiss: {
+                // The sheet can close (e.g. swiped away) without LinkKit calling `onExit`. If the
+                // attempt is still waiting on Link at that point, nothing else would ever clear
+                // "Connecting…". A success has already moved to `.exchangingToken`, and every
+                // failure/cancel has already reset, so those are deliberately left alone.
+                if connectionAttempt == .requestingLinkToken { resetLinkAttempt() }
+            }) {
                 linkSession?.sheet()
             }
             .confirmationDialog(
@@ -852,6 +865,75 @@ struct ConnectedAccountsView: View {
         .padding(.horizontal, Theme.Spacing.lg)
     }
 
+    // MARK: - Physical-device diagnostics (DEBUG builds only)
+    //
+    // Compiled out of Release entirely: the call site above, this panel, and `PlaidLinkDiagnostics`
+    // itself are all `#if DEBUG`. Every field comes from `PlaidLinkDiagnostics.shared`, which can
+    // only ever hold stage names, a status code, booleans, durations and a closed-set category.
+
+    #if DEBUG
+    @State private var didCopyDiagnostics = false
+
+    @ViewBuilder
+    private var plaidLinkDiagnosticsPanel: some View {
+        let diagnostics = PlaidLinkDiagnostics.shared
+        if diagnostics.stage != .idle {
+            CardBackground {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    Text("Plaid Link Diagnostics")
+                        .font(Theme.captionFont)
+                        .foregroundStyle(Theme.textTertiary)
+                    diagnosticsRow("Stage", diagnostics.stage.displayName)
+                    if let before = diagnostics.stageBeforeFailure {
+                        diagnosticsRow("Stalled After", before.displayName)
+                    }
+                    // Live while an attempt is still in flight, so a stall is visible as a climbing
+                    // number rather than a frozen one.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        diagnosticsRow("Elapsed", Self.elapsedText(diagnostics, now: context.date))
+                    }
+                    diagnosticsRow("HTTP Status", diagnostics.httpStatus.map(String.init) ?? "—")
+                    diagnosticsRow("Timeout Armed", diagnostics.timeoutArmed ? "Yes" : "No")
+                    diagnosticsRow("Timeout Fired", diagnostics.timeoutFired ? "Yes" : "No")
+                    diagnosticsRow("Handler Ready", diagnostics.handlerExists ? "Yes" : "No")
+                    diagnosticsRow("Presentation Requested", diagnostics.presentationRequested ? "Yes" : "No")
+                    diagnosticsRow("Error Category", diagnostics.errorCategory ?? "None")
+
+                    Button {
+                        UIPasteboard.general.string = diagnostics.copyableText
+                        didCopyDiagnostics = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { didCopyDiagnostics = false }
+                    } label: {
+                        Text(didCopyDiagnostics ? "Copied!" : "Copy Diagnostics")
+                            .font(Theme.captionFont)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.accent)
+                }
+            }
+            .padding(.horizontal, Theme.Spacing.lg)
+        }
+    }
+
+    private static func elapsedText(_ diagnostics: PlaidLinkDiagnostics, now: Date) -> String {
+        guard let started = diagnostics.startedAt else { return "—" }
+        let end = diagnostics.isTerminal ? (diagnostics.lastUpdatedAt ?? now) : now
+        return String(format: "%.1fs", end.timeIntervalSince(started))
+    }
+
+    private func diagnosticsRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(Theme.textTertiary)
+            Spacer()
+            Text(value)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+    #endif
+
     private var connectionButtonTitle: String {
         switch connectionAttempt {
         case .requestingLinkToken: return "Connecting…"
@@ -930,12 +1012,78 @@ struct ConnectedAccountsView: View {
 
     // MARK: - Actions
 
+    /// PLAID LINK FREEZE FIX — the ONE place every terminal Link-attempt path (failure, cancellation,
+    /// Link error, timeout, presentation failure, or a sheet dismissed without an exit callback)
+    /// resets in-flight state. It clears every piece of Link-attempt state that exists: the loading
+    /// state, the LinkKit session, the sheet flag, the OAuth-return flag, the presentation watchdog,
+    /// and the reconnect/active-connection markers. `error == nil` returns to idle; otherwise the
+    /// message is shown and the Connect button is immediately usable again.
+    @MainActor
+    private func resetLinkAttempt(error: String? = nil, keepingActiveConnectionId: String? = nil) {
+        presentationWatchdog?.cancel()
+        presentationWatchdog = nil
+        isPresentingLink = false
+        linkSession = nil
+        plaidConnection.hasActiveLinkFlow = false
+        linkReconnectingConnectionId = nil
+        // A failed RECONNECT keeps its connection marked so the message shows on that card.
+        activeConnectionId = keepingActiveConnectionId
+        connectionAttempt = error.map { .failed($0) } ?? .idle
+        #if DEBUG
+        // An ERROR path's specific stage/category was already recorded by whatever detected it.
+        if error == nil { PlaidLinkDiagnostics.shared.record(.exited) }
+        #endif
+    }
+
+    /// Runs the Link-token request under the 20-second startup limit and records, in DEBUG, that the
+    /// timer was armed and whether it fired. One call = one request; there is no retry here.
+    private func requestLinkTokenWithTimeout(_ operation: @escaping @Sendable () async throws -> String) async throws -> String {
+        do {
+            return try await LinkAttemptTimeout.run(onTimerArmed: {
+                #if DEBUG
+                PlaidLinkDiagnostics.shared.armTimeout()
+                #endif
+            }, operation)
+        } catch let timedOut as LinkAttemptTimedOut {
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.fireTimeout()
+            #endif
+            throw timedOut
+        }
+    }
+
+    /// Arms the "Link was requested but never appeared" watchdog. Cancelled by `onLoad`, by every
+    /// reset, and by a successful exit.
+    private func armPresentationWatchdog() {
+        presentationWatchdog?.cancel()
+        presentationWatchdog = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: UInt64(LinkAttemptTimeout.startupSeconds * 1_000_000_000)) }
+            catch { return }
+            guard connectionAttempt == .requestingLinkToken else { return }
+            PlaidLinkLogging.logLifecycle("link_presentation_timed_out", isReconnect: linkReconnectingConnectionId != nil)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.fireTimeout()
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "presentation_timeout")
+            #endif
+            resetLinkAttempt(
+                error: "The bank connection screen didn't open. Please try again.",
+                keepingActiveConnectionId: linkReconnectingConnectionId
+            )
+        }
+    }
+
     /// Step 1: ask the backend for a `link_token` for a NEW connection, then open Plaid Link's own
     /// hosted UI with it. This app never constructs that UI itself and never sees a bank
     /// credential — Plaid Link renders its own login screen (the user picks their OWN institution
     /// there; nothing here assumes which one) and hands back only a short-lived `public_token`
     /// plus institution metadata on success.
     private func connect() async {
+        // One tap = one attempt: a second tap before the button visibly disables must do nothing.
+        guard connectionAttempt != .requestingLinkToken, connectionAttempt != .exchangingToken else { return }
+        #if DEBUG
+        PlaidLinkDiagnostics.shared.reset()
+        PlaidLinkDiagnostics.shared.record(.tapReceived)
+        #endif
         connectionAttempt = .requestingLinkToken
         activeConnectionId = nil
         linkReconnectingConnectionId = nil
@@ -944,14 +1092,23 @@ struct ConnectedAccountsView: View {
         #endif
         PlaidLinkLogging.logLifecycle("link_token_creation_started", isReconnect: false)
         do {
-            let linkToken = try await backend.createLinkToken()
+            let linkToken = try await requestLinkTokenWithTimeout { try await backend.createLinkToken() }
             #if DEBUG
             print("[PlaidMulti] Link token created")
             #endif
             presentLink(withToken: linkToken)
+        } catch is LinkAttemptTimedOut {
+            PlaidLinkLogging.logLifecycle("link_token_creation_timed_out", isReconnect: false)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "timeout")
+            #endif
+            resetLinkAttempt(error: LinkAttemptTimedOut().localizedDescription)
         } catch {
             PlaidLinkLogging.logLifecycle("link_token_creation_failed", isReconnect: false)
-            connectionAttempt = .failed(error.localizedDescription)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: Self.safeErrorCategory(error))
+            #endif
+            resetLinkAttempt(error: error.localizedDescription)
         }
     }
 
@@ -964,19 +1121,34 @@ struct ConnectedAccountsView: View {
     /// already-synced transaction/account are untouched. Only a successful Link session changes
     /// anything server-side.
     private func reconnect(_ connection: PlaidConnection) async {
+        guard connectionAttempt != .requestingLinkToken, connectionAttempt != .exchangingToken else { return }
+        #if DEBUG
+        PlaidLinkDiagnostics.shared.reset()
+        PlaidLinkDiagnostics.shared.record(.tapReceived)
+        #endif
         activeConnectionId = connection.id
         connectionAttempt = .requestingLinkToken
         linkReconnectingConnectionId = connection.id
         PlaidLinkLogging.logLifecycle("link_token_creation_started", isReconnect: true, institutionName: connection.institutionName)
         do {
-            let linkToken = try await backend.createUpdateLinkToken(connectionId: connection.id)
+            let connectionId = connection.id
+            let linkToken = try await requestLinkTokenWithTimeout { try await backend.createUpdateLinkToken(connectionId: connectionId) }
             #if DEBUG
             print("[SpendSmartBuild] Link Update Mode started")
             #endif
             presentLink(withToken: linkToken)
+        } catch is LinkAttemptTimedOut {
+            PlaidLinkLogging.logLifecycle("link_token_creation_timed_out", isReconnect: true, institutionName: connection.institutionName)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "timeout")
+            #endif
+            resetLinkAttempt(error: LinkAttemptTimedOut().localizedDescription, keepingActiveConnectionId: connection.id)
         } catch {
             PlaidLinkLogging.logLifecycle("link_token_creation_failed", isReconnect: true, institutionName: connection.institutionName)
-            connectionAttempt = .failed(error.localizedDescription)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: Self.safeErrorCategory(error))
+            #endif
+            resetLinkAttempt(error: error.localizedDescription, keepingActiveConnectionId: connection.id)
         }
     }
 
@@ -984,6 +1156,10 @@ struct ConnectedAccountsView: View {
         let configuration = LinkTokenConfiguration(
             token: linkToken,
             onSuccess: { success in
+                // Marked synchronously, BEFORE the async handler runs: LinkKit may close its own
+                // sheet first, and the sheet's `onDismiss` recovery must see "exchanging", never
+                // "still waiting on Link", or it would reset a successful attempt.
+                connectionAttempt = .exchangingToken
                 Task {
                     await handleLinkSuccess(
                         publicToken: success.publicToken,
@@ -993,8 +1169,7 @@ struct ConnectedAccountsView: View {
                 }
             },
             onExit: { exit in
-                isPresentingLink = false
-                plaidConnection.hasActiveLinkFlow = false
+                // Captured BEFORE `resetLinkAttempt` clears `linkReconnectingConnectionId`.
                 let isReconnect = linkReconnectingConnectionId != nil
                 if let error = exit.error {
                     // A real Link error, distinct from the user simply closing Link below.
@@ -1004,7 +1179,13 @@ struct ConnectedAccountsView: View {
                         institutionName: exit.metadata.institution?.name,
                         errorCode: error.errorCode.description
                     )
-                    connectionAttempt = .failed(error.displayMessage ?? error.errorMessage)
+                    #if DEBUG
+                    PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "link_exit_error")
+                    #endif
+                    resetLinkAttempt(
+                        error: error.displayMessage ?? error.errorMessage,
+                        keepingActiveConnectionId: linkReconnectingConnectionId
+                    )
                 } else {
                     // The user closed Link without finishing — not a real failure, just back to
                     // idle. Logged for both new-connection and reconnect sessions (previously this
@@ -1014,8 +1195,7 @@ struct ConnectedAccountsView: View {
                         isReconnect: isReconnect,
                         institutionName: exit.metadata.institution?.name
                     )
-                    connectionAttempt = .idle
-                    activeConnectionId = nil
+                    resetLinkAttempt()
                 }
             },
             onEvent: { event in
@@ -1031,18 +1211,41 @@ struct ConnectedAccountsView: View {
             },
             onLoad: {
                 PlaidLinkLogging.logLifecycle("link_loaded", isReconnect: linkReconnectingConnectionId != nil)
+                // LinkKit's own "content loaded" signal — the only real proof Link rendered. Never
+                // inferred from `isPresentingLink`, which only says a sheet was REQUESTED.
+                presentationWatchdog?.cancel()
+                presentationWatchdog = nil
+                #if DEBUG
+                PlaidLinkDiagnostics.shared.record(.presented)
+                #endif
             }
         )
 
+        #if DEBUG
+        PlaidLinkDiagnostics.shared.record(.creatingHandler)
+        #endif
         do {
+            // The handler is created and stored FIRST; the sheet flag is only set once that works.
             linkSession = try Plaid.createPlaidLinkSession(configuration: configuration)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.handlerCreated)
+            PlaidLinkDiagnostics.shared.record(.requestingPresentation)
+            #endif
             isPresentingLink = true
+            armPresentationWatchdog()
             // Marks a Link flow as genuinely in progress — see `PlaidConnectionManager
             // .hasActiveLinkFlow`'s doc comment for why this exists: it's the only signal
             // available if a Plaid OAuth return URL arrives while no flow was ever started.
             plaidConnection.hasActiveLinkFlow = true
         } catch {
-            connectionAttempt = .failed(error.localizedDescription)
+            PlaidLinkLogging.logLifecycle("link_handler_creation_failed", isReconnect: linkReconnectingConnectionId != nil)
+            #if DEBUG
+            PlaidLinkDiagnostics.shared.record(.failed, errorCategory: "link_handler_creation")
+            #endif
+            resetLinkAttempt(
+                error: "The bank connection screen couldn't be opened. Please try again.",
+                keepingActiveConnectionId: linkReconnectingConnectionId
+            )
         }
     }
 
@@ -1051,7 +1254,10 @@ struct ConnectedAccountsView: View {
     /// (`linkReconnectingConnectionId` set), hands off to `completeReconnect` — see its own doc
     /// comment for the required post-update-mode sequence.
     private func handleLinkSuccess(publicToken: String, institutionId: String, institutionName: String) async {
+        presentationWatchdog?.cancel()
+        presentationWatchdog = nil
         isPresentingLink = false
+        linkSession = nil
         plaidConnection.hasActiveLinkFlow = false
         connectionAttempt = .exchangingToken
         let isReconnect = linkReconnectingConnectionId != nil
